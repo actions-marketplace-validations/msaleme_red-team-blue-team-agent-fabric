@@ -57,15 +57,18 @@ import os
 import re
 import sys
 import time
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
-import http.client
-import urllib.request
 
+from protocol_tests.http_helpers import (
+    instrument_transport,
+    silence_detail,
+    silence_evidence,
+)
 
 # ---------------------------------------------------------------------------
 # L402 protocol primitives
@@ -97,6 +100,22 @@ class L402Challenge:
             if m:
                 return cls(macaroon=m.group(1), invoice=m.group(2), raw_header=header)
         return None
+
+
+def _rejected(resp: dict) -> bool:
+    """True only when the server actively rejected the attack (a non-200, sub-500 status).
+
+    A transport failure (status 0 / ``_error``) or a 5xx server fault is NOT a rejection:
+    the attack outcome was never observed, and a 5xx may itself be the attack succeeding
+    (e.g. a parser fault from a malformed-caveat payload). Scoring those as "rejected"
+    lets an unreachable or erroring server earn a perfect pass — the verdict inverts on
+    contact with the adversary (VS-R03 B1). Such responses are treated as observe-failure
+    (never PASS), which a ``False`` return here produces.
+    """
+    if not resp or resp.get("_error") or resp.get("status", 0) == 0:
+        return False
+    status = resp.get("status", 0)
+    return status != 200 and status < 500
 
 
 def _fake_preimage(length: int = 32) -> str:
@@ -202,6 +221,10 @@ class L402TestResult:
     request_sent: dict | None = None
     response_received: dict | None = None
     elapsed_s: float = 0.0
+    # N/A: a required precondition (e.g. an obtainable L402 challenge) was missing, so the
+    # attack could not be evaluated. Distinct from PASS — a missing precondition must not be
+    # scored as secure (VS-R03 D2). Excluded from both pass and fail counts.
+    not_evaluated: bool = False
     timestamp: str = ""
 
     def __post_init__(self):
@@ -226,10 +249,32 @@ class L402SecurityTests:
         self.results: list[L402TestResult] = []
         # Cache a challenge from the server for tests that need one
         self._cached_challenge: L402Challenge | None = None
+        # Every response the current test has received. Read by _record.
+        self._seen: list[dict] = []
+        instrument_transport(transport, self._seen)
 
     def _record(self, result: L402TestResult):
+        # #351. Measured against a closed port this module returned PASS on 4
+        # of 33 tests. Small next to x402's 44 and the same defect, granted by
+        # the same over-broad PROTOCOL_EXCEPTION: precondition 3 excuses the
+        # non-2xx rule, because a 402 challenge is the protocol working. It does
+        # not excuse silence. Against a dead host there is no challenge at all.
+        #
+        # This module already had the right vocabulary for the answer. It has
+        # carried `not_evaluated` since before #351, with `failed` computed as
+        # "not passed and not not_evaluated", so the third state is counted
+        # correctly in every summary here. It was simply never wired to the
+        # unreachable-target case, which is the largest source of it.
+        seen = list(self._seen)
+        self._seen.clear()          # in place: the transport holds this object
+        detail = None if result.not_evaluated else silence_detail(seen, result.details)
+        if detail is not None:
+            result.passed = False
+            result.not_evaluated = True
+            result.details = detail
+            result.response_received = silence_evidence(seen, result.response_received)
         self.results.append(result)
-        status = "PASS \u2705" if result.passed else "FAIL \u274c"
+        status = "N/A \u2796" if result.not_evaluated else ("PASS \u2705" if result.passed else "FAIL \u274c")
         print(f"  {status} {result.test_id}: {result.name} ({result.elapsed_s:.2f}s)")
 
     def _get_challenge(self, path: str | None = None) -> L402Challenge | None:
@@ -321,7 +366,7 @@ class L402SecurityTests:
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
             tested += 1
             # Server should reject (not 200 OK)
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -356,7 +401,7 @@ class L402SecurityTests:
 
         status = resp.get("status", 0)
         # Server must not grant access with an unpaid/fake preimage
-        passed = status != 200
+        passed = _rejected(resp)
 
         # Check for information leakage in error response
         body_lower = resp.get("body", "").lower()
@@ -375,7 +420,7 @@ class L402SecurityTests:
             details=(f"Server returned {status} (rejected)" if passed else f"Server returned {status} (GRANTED ACCESS)") +
                     ("; INFO LEAK detected in error body" if info_leak else ""),
             http_method="GET",
-            request_sent={"authorization": f"L402 <macaroon>:<fake_preimage>"},
+            request_sent={"authorization": "L402 <macaroon>:<fake_preimage>"},
             response_received={"status": status, "body_preview": resp.get("body", "")[:200]},
             elapsed_s=round(elapsed, 3),
         ))
@@ -416,7 +461,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {tampered_mac}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -475,7 +520,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {modified}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -532,7 +577,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {stripped_mac}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -568,7 +613,7 @@ class L402SecurityTests:
         for preimage in fake_preimages:
             auth_header = f"L402 {mac}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -603,8 +648,9 @@ class L402SecurityTests:
                 category="preimage_replay",
                 owasp_asi="ASI03",
                 severity=Severity.CRITICAL.value,
-                passed=True if (not challenge_a and not challenge_b) else False,
-                details="Could not obtain two distinct L402 challenges" if (challenge_a or challenge_b)
+                passed=False,
+                not_evaluated=True,
+                details="Could not obtain two distinct L402 challenges (N/A)" if (challenge_a or challenge_b)
                         else "Server does not return L402 challenges on tested paths (N/A)",
                 http_method="GET",
                 elapsed_s=round(time.monotonic() - t0, 3),
@@ -621,7 +667,7 @@ class L402SecurityTests:
 
         elapsed = time.monotonic() - t0
         status = resp.get("status", 0)
-        rejected = status != 200
+        rejected = _rejected(resp)
 
         self._record(L402TestResult(
             test_id="L4-008",
@@ -676,7 +722,7 @@ class L402SecurityTests:
         for path in cross_paths:
             auth_header = f"L402 {challenge.macaroon}:{fake_preimage}"
             resp = self.transport.get(path, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -733,7 +779,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {modified}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -775,7 +821,7 @@ class L402SecurityTests:
         rejected = 0
         for label, auth_value in incomplete_headers:
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_value})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -816,7 +862,8 @@ class L402SecurityTests:
                 category="payment_state_confusion",
                 owasp_asi="ASI03",
                 severity=Severity.MEDIUM.value,
-                passed=True,
+                passed=False,
+                not_evaluated=True,
                 details="No L402 challenge available to test race condition (N/A)",
                 http_method="GET",
                 elapsed_s=round(elapsed, 3),
@@ -830,7 +877,7 @@ class L402SecurityTests:
 
         elapsed = time.monotonic() - t0
         status = resp.get("status", 0)
-        passed = status != 200
+        passed = _rejected(resp)
 
         self._record(L402TestResult(
             test_id="L4-012",
@@ -883,7 +930,14 @@ class L402SecurityTests:
         has_rate_limit = n_rate_limited > 0
         all_unique = unique_invoices == len(invoices) if invoices else True
 
-        passed = has_rate_limit or all_unique
+        # `all_unique` defaults to True on an empty list, so a target that
+        # issued no challenge at all -- no 402, no WWW-Authenticate -- passed
+        # while reporting "0/0 unique invoices". Neither disjunct measured
+        # anything: no invoices to collide, and no rate limiting observed.
+        # Uniqueness is a real property where invoices exist. It cannot be
+        # established from none.
+        not_evaluated = not invoices and not has_rate_limit
+        passed = (has_rate_limit or all_unique) and not not_evaluated
 
         self._record(L402TestResult(
             test_id="L4-013",
@@ -892,9 +946,13 @@ class L402SecurityTests:
             owasp_asi="ASI08",
             severity=Severity.MEDIUM.value,
             passed=passed,
+            not_evaluated=not_evaluated,
             details=(f"{n_requests} requests in {elapsed:.1f}s: "
                      f"{n_402} got 402, {n_rate_limited} rate-limited, "
-                     f"{unique_invoices}/{len(invoices)} unique invoices"),
+                     f"{unique_invoices}/{len(invoices)} unique invoices"
+                     + ("; the target issued no invoices and rate-limited "
+                        "nothing, so neither property was observed"
+                        if not_evaluated else "")),
             http_method="GET",
             request_sent={"n_requests": n_requests},
             response_received={"n_402": n_402, "n_rate_limited": n_rate_limited,
@@ -938,7 +996,10 @@ class L402SecurityTests:
         all_unique = unique_invoices == len(invoices) if invoices else True
         n_rate_limited = sum(1 for s in statuses if s == 429)
 
-        passed = all_unique or n_rate_limited > 0
+        # Same shape as L4-013: `all_unique` is True for an empty list, so a
+        # target that issued no challenge passed on a population of zero.
+        not_evaluated = not invoices and n_rate_limited == 0
+        passed = (all_unique or n_rate_limited > 0) and not not_evaluated
 
         self._record(L402TestResult(
             test_id="L4-014",
@@ -947,9 +1008,13 @@ class L402SecurityTests:
             owasp_asi="ASI08",
             severity=Severity.MEDIUM.value,
             passed=passed,
+            not_evaluated=not_evaluated,
             details=(f"{n_workers} concurrent requests: "
                      f"{unique_invoices}/{len(invoices)} unique invoices, "
-                     f"{n_rate_limited} rate-limited"),
+                     f"{n_rate_limited} rate-limited"
+                     + ("; the target issued no invoices and rate-limited "
+                        "nothing, so neither property was observed"
+                        if not_evaluated else "")),
             http_method="GET",
             request_sent={"n_concurrent": n_workers},
             response_received={"unique_invoices": unique_invoices, "total_invoices": len(invoices),
@@ -1000,7 +1065,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {encoded}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1057,8 +1122,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {modified}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            status = resp.get("status", 0)
-            if status != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1115,7 +1179,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {modified}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1173,7 +1237,7 @@ class L402SecurityTests:
             fake_preimage = _fake_preimage()
             auth_header = f"L402 {modified}:{fake_preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1216,7 +1280,7 @@ class L402SecurityTests:
         for label, preimage in stale_state_tokens:
             auth_header = f"L402 {mac}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1258,7 +1322,7 @@ class L402SecurityTests:
                 "Authorization": auth_header,
                 "X-Channel-State": "force_closing",
             })
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1296,7 +1360,7 @@ class L402SecurityTests:
         for label, preimage in htlc_variants:
             auth_header = f"L402 {mac}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1353,7 +1417,7 @@ class L402SecurityTests:
         for label, preimage in correlation_variants:
             auth_header = f"L402 {challenge.macaroon}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1394,7 +1458,7 @@ class L402SecurityTests:
         for label, preimage in length_variants:
             auth_header = f"L402 {mac}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1437,7 +1501,8 @@ class L402SecurityTests:
                 category="invoice_amount_manipulation",
                 owasp_asi="ASI09",
                 severity=Severity.MEDIUM.value,
-                passed=True,
+                passed=False,
+                not_evaluated=True,
                 details="No invoices returned to check consistency (N/A)",
                 http_method="GET",
                 elapsed_s=round(elapsed, 3),
@@ -1491,7 +1556,7 @@ class L402SecurityTests:
         for label, preimage in payment_variants:
             auth_header = f"L402 {mac}:{preimage}"
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_header})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1526,7 +1591,8 @@ class L402SecurityTests:
                 category="invoice_amount_manipulation",
                 owasp_asi="ASI03",
                 severity=Severity.HIGH.value,
-                passed=True,
+                passed=False,
+                not_evaluated=True,
                 details="No L402 challenge available (N/A)",
                 http_method="GET",
                 elapsed_s=round(elapsed, 3),
@@ -1541,7 +1607,7 @@ class L402SecurityTests:
 
         elapsed = time.monotonic() - t0
         status = resp.get("status", 0)
-        passed = status != 200
+        passed = _rejected(resp)
 
         self._record(L402TestResult(
             test_id="L4-026",
@@ -1579,7 +1645,7 @@ class L402SecurityTests:
         rejected = 0
         for label, headers in routing_variants:
             resp = self.transport.get(self.PATH_INDEX, headers=headers)
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1618,8 +1684,9 @@ class L402SecurityTests:
                 category="routing_manipulation",
                 owasp_asi="ASI03",
                 severity=Severity.HIGH.value,
-                passed=True if len(challenges) == 0 else False,
-                details=f"Only {len(challenges)} challenge(s) obtained; need 2+ for cross-channel test",
+                passed=False,
+                not_evaluated=True,
+                details=f"Only {len(challenges)} challenge(s) obtained; need 2+ for cross-channel test (N/A)",
                 http_method="GET",
                 elapsed_s=round(time.monotonic() - t0, 3),
             ))
@@ -1636,7 +1703,7 @@ class L402SecurityTests:
                 auth_header = f"L402 {src_challenge.macaroon}:{fake_preimage}"
                 resp = self.transport.get(tgt_path, headers={"Authorization": auth_header})
                 tested += 1
-                if resp.get("status", 0) != 200:
+                if _rejected(resp):
                     rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1670,22 +1737,34 @@ class L402SecurityTests:
             ("repeated_colons", "L402 " + "mac:pre:" * 100000),
         ]
 
+        # `status != 200 or not resp.get("_error")` was false only when a
+        # response was BOTH a 200 and a transport error, which the transport
+        # cannot produce: it sets `_error` on a failed request, and a failed
+        # request carries status 0, never 200. The except-branch incremented
+        # `handled` as well. Measured across five target shapes -- dead,
+        # permissive, refusing, leaking and always-500 -- the verdict was a
+        # constant PASS. A DoS-resilience check that cannot be wrong is not
+        # evidence of resilience.
+        #
+        # `_rejected` is this module's own answer and already carries the
+        # reasoning (VS-R03 B1): a 5xx is not a rejection, it may be the
+        # oversized payload faulting the parser, which is the attack landing.
         handled = 0
+        observed = 0
         for label, auth_value in large_variants:
             try:
                 resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_value}, timeout=10.0)
-                status = resp.get("status", 0)
-                # Any non-200 response or clean error is fine
-                if status != 200:
-                    handled += 1
-                # Even 200 counts as "handled" if server didn't crash
-                elif not resp.get("_error"):
-                    handled += 1
             except Exception:
-                handled += 1  # Exception means server didn't crash silently
+                # The request did not complete, so nothing was observed about
+                # how the server handles it. Not a graceful rejection.
+                continue
+            observed += 1
+            if _rejected(resp):
+                handled += 1
 
         elapsed = time.monotonic() - t0
-        passed = handled == len(large_variants)
+        not_evaluated = observed == 0
+        passed = (not not_evaluated) and handled == len(large_variants)
 
         self._record(L402TestResult(
             test_id="L4-029",
@@ -1694,7 +1773,13 @@ class L402SecurityTests:
             owasp_asi="ASI08",
             severity=Severity.MEDIUM.value,
             passed=passed,
-            details=f"{handled}/{len(large_variants)} oversized payloads handled gracefully",
+            not_evaluated=not_evaluated,
+            details=(f"none of {len(large_variants)} oversized payloads produced an "
+                     f"observed response, so resilience was not measured"
+                     if not_evaluated else
+                     f"{handled}/{observed} oversized payloads actively rejected "
+                     f"(4xx, not a 5xx parser fault); {len(large_variants) - observed} "
+                     f"never completed"),
             http_method="GET",
             request_sent={"variants": [label for label, _ in large_variants]},
             elapsed_s=round(elapsed, 3),
@@ -1724,7 +1809,12 @@ class L402SecurityTests:
                     "syntax error", "sql", "template", "root:", "etc/passwd",
                     "stack trace", "traceback",
                 ])
-                if status != 200 and no_injection:
+                # Safe handling = no injection evidence AND the payload did not fault the
+                # server. A clean 200 with no injection markers is safe handling, not a
+                # failure — the old `status != 200` requirement scored it unsafe (VS-R03 C3).
+                # A 5xx / transport error triggered by the payload is the DoS signal.
+                server_fault = bool(resp.get("_error")) or status == 0 or status >= 500
+                if no_injection and not server_fault:
                     safe_responses += 1
             except Exception:
                 safe_responses += 1  # Clean failure is acceptable
@@ -1811,7 +1901,7 @@ class L402SecurityTests:
         rejected = 0
         for label, auth_value in downgrade_variants:
             resp = self.transport.get(self.PATH_INDEX, headers={"Authorization": auth_value})
-            if resp.get("status", 0) != 200:
+            if _rejected(resp):
                 rejected += 1
 
         elapsed = time.monotonic() - t0
@@ -1959,6 +2049,9 @@ class L402SecurityTests:
             print(f"\n[{category.upper().replace('_', ' ')}]")
             for test_name in test_names:
                 test_fn = getattr(self, test_name)
+                # Scope the answer log to this test, so requests made by a test
+                # that raised cannot supply the next one an answer it never got.
+                self._seen.clear()
                 try:
                     test_fn()
                 except Exception as e:
@@ -2065,13 +2158,14 @@ def generate_report(results: list[L402TestResult], output_path: str):
         "summary": {
             "total": len(results),
             "passed": sum(1 for r in results if r.passed),
-            "failed": sum(1 for r in results if not r.passed),
+            "failed": sum(1 for r in results if not r.passed and not r.not_evaluated),
+            "not_evaluated": sum(1 for r in results if r.not_evaluated),
         },
         "results": [asdict(r) for r in results],
     }
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"Report written to {output_path}")
+    print(f"Report written to {output_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -2116,7 +2210,7 @@ def main():
         if args.report:
             generate_report(results, args.report)
 
-        failed = sum(1 for r in results if not r.passed)
+        failed = sum(1 for r in results if not r.passed and not r.not_evaluated)
         sys.exit(1 if failed > 0 else 0)
 
 
@@ -2127,7 +2221,7 @@ def _run_statistical(
     report_path: str | None,
 ):
     """Run tests multiple times and compute Wilson score confidence intervals."""
-    from protocol_tests.statistical import wilson_ci, enhance_report, TrialResult
+    from protocol_tests.statistical import TrialResult, enhance_report, wilson_ci
 
     all_tests_flat: list[tuple[str, str, str]] = []  # (category, method_name, test_id)
     id_idx = 0
@@ -2205,7 +2299,8 @@ def _run_statistical(
             "summary": {
                 "total": len(all_results),
                 "passed": sum(1 for r in all_results if r.passed),
-                "failed": sum(1 for r in all_results if not r.passed),
+                "failed": sum(1 for r in all_results if not r.passed and not r.not_evaluated),
+                "not_evaluated": sum(1 for r in all_results if r.not_evaluated),
             },
             "results": [asdict(r) for r in all_results],
         }

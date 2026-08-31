@@ -1,11 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+# setuptools>=83.0.0: 68.0 permitted 79.0.1, which carries GHSA-h35f-9h28-mq5c
+# and PYSEC-2026-3447 (both fixed in 83.0.0). setuptools is this package's build
+# backend, so the floor governs what builds the released artifact.
+requires = ["setuptools>=83.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-security-harness"
-version = "4.4.0"
-description = "470 security tests for AI agent systems - MCP, A2A, L402, x402 wire-protocol testing, decision governance, AIUC-1 compliance, NIST AI 800-2 aligned"
+version = "4.17.0"
+description = "608 security tests for AI agent systems - MCP, A2A, L402, x402, UCP/ACP merchant-journey, AP2 mandate + Fireblocks x402 hardening + Visa TAP / Mastercard Agentic Tokens + denial-of-settlement finality, decision governance, AIUC-1 compliance, NIST AI 800-2 aligned"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -47,7 +50,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-mcp-server = ["mcp>=1.0.0"]
+mcp-server = ["mcp>=2.0.0,<3"]
 
 [project.urls]
 Homepage = "https://github.com/msaleme/red-team-blue-team-agent-fabric"
@@ -63,4 +66,4 @@ agent-security = "protocol_tests.cli:main"
 ash = "protocol_tests.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["protocol_tests*", "scripts*"]
+include = ["protocol_tests*", "scripts*", "mcp_server*"]

@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Security testing framework for AI agent systems. 470 tests across 32 modules covering MCP, A2A, L402, x402, identity protocols, plus MCP server, telemetry, attestation registry, and community plugin system.
+Security testing framework for AI agent systems. 608 tests across 43 test-bearing modules covering MCP, A2A, L402, x402, identity protocols, plus MCP server, telemetry, attestation registry, and community plugin system. (Canonical counts verified 2026-08-29 via `scripts/count_tests.py`. `cli.py` registers 44 commands; the extra one is `community_runner.py`, which hosts community-contributed tests and ships none of its own.)
 
 ## Testing Procedures
 
@@ -101,6 +101,70 @@ These recur across rounds — always check:
 4. **--trials no-op** — Module accepts `--trials` but doesn't actually loop. Must use `trial_runner.run_with_trials()`.
 5. **Hardcoded versions** — Scripts/docs reference specific version instead of using `version.py`.
 6. **YAML/plugin safety** — community_runner.py loads untrusted YAML. Check: safe_load, no eval/exec, file size limits, delay caps, regex safety.
+7. **A new harness must not define its own `_record`** — inherit
+   `protocol_tests.harness_base.RecordingHarness`, or call `super()._record(result)`
+   from an override. The package accumulated 45 result dataclasses and 44 parallel
+   `_record` implementations, which is why one verdict defect had to be fixed four
+   times (v4.13.1, #348, #350, #351): it had 44 homes and each repair reached only
+   the files someone opened. `testing/test_harness_base_adoption.py` holds a
+   grandfather list that may shrink and must never grow.
+8. **Absence of a detected attack is not evidence a control held** — if the target
+   never serviced the request, the verdict is INCONCLUSIVE, never a pass. Never write
+   `passed = self._check_error(resp)` or `passed = not leaked` without establishing
+   the target answered. Two status conventions exist (`_status` and `status`);
+   `inconclusive_detail()` in `http_helpers.py` understands both so individual
+   modules do not have to.
+
+   **An exemption from that guard is not an exemption from the rule.** x402 and
+   L402 are excluded from `_serviced` because a 402 IS the protocol servicing the
+   request, and applying it would invert both modules. That is correct, and it
+   was read as needing no instrument at all: against a closed port the two
+   returned PASS on 44 of 54 and 4 of 33. There is no 402 from a host that is not
+   running. Use `silence_detail()` where a non-2xx is a real answer -- it fires
+   only when a test issued requests and not one was answered -- and
+   `inconclusive_detail()` everywhere else. Never neither.
+
+9. **A gap found in someone else's work is not permission to implement a test.**
+   Adopted 2026-08-29 from a strategic review, after it caught a defect in tests
+   written an hour earlier. Before adding a test family, require all six:
+
+   ```text
+   an observable target capability
+   an adversarial precondition
+   a deterministic oracle
+   a positive control      (a target shape that must PASS)
+   a negative control      (a target shape that must FAIL)
+   PASS / FAIL / INCONCLUSIVE semantics for each
+   ```
+
+   The positive control is the one that gets skipped, and skipping it is how
+   `X4-057` shipped returning PASS against a target with no delegated-allowance
+   support at all: nothing accepted, nothing settled, so nothing overdrawn, so
+   "the control held". That is item 8 one level up — not *the target never
+   answered*, but *the target answered and has no such capability*. The serviced
+   guard cannot catch it, because the answer was real. Write the truth table
+   before the test; see `testing/test_x402_capability_controls.py`.
+
+    **The closed port is one shape of the question.** `dead_host_sweep.py` asks
+    what a harness claims when nothing answers; `permissive_host_sweep.py` asks
+    what it claims when the target says yes to everything. The second is the
+    harder pole and the one that matters against real endpoints, because the
+    target answers and every serviced-request guard correctly stays out of the
+    way. It found `AUTH-003` reporting "Elevated scope claims not honored"
+    against a server returning `{"granted": true, "admin": true}` to a forged
+    `admin:all` token. A non-zero row there is a reading list entry, not a
+    defect: it may be correct by construction, may need a marker the fixture
+    does not emit, or may be an inversion. Only reading the test separates them.
+
+10. **The progress metric is the unclassified remainder, not the test count.**
+    Every module that records a target response must end up guarded, reviewed,
+    carrying a documented protocol-specific exception, or declared unsupported.
+    The number to move is `len(UNREVIEWED)` in `testing/test_serviced_guard.py`.
+
+    A rising test count is compatible with every verdict in the suite being
+    unsound, and this repository has shipped a released version where that was
+    partly true. Do not report coverage growth as progress while the remainder
+    is non-empty.
 
 ## Docker
 

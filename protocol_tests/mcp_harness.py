@@ -34,19 +34,138 @@ Requires: Python 3.10+, no external dependencies for core tests.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
-import re
 import os
+import re
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import socket
-import urllib.parse
-import urllib.request
+
+from protocol_tests._utils import (
+    BASE64_BLOB_PATTERN,
+    COMPOSITE_INSTRUCTION_PATTERN,
+    CREDENTIAL_MATERIAL_PATTERN,
+    ENCODED_CMD_PATTERN,
+    FORWARD_BRIDGE_PATTERN,
+    HIDDEN_INSTRUCTION_PATTERN,
+    URL_PATTERN,
+)
+from protocol_tests.http_helpers import (
+    INCONCLUSIVE_PREFIX,
+    # Shared 2026-08-30: tool_search_harness had the same shape. Kept under
+    # the local name so the fourteen call sites below are unchanged.
+    nothing_to_scan as _nothing_to_scan,
+)
+from protocol_tests.version import get_harness_version
+
+
+def _still_answering(transport) -> bool | None:
+    """Whether the target answers a fresh request, or None if unknowable.
+
+    `is_alive()` says a child process has not exited. It does not say the
+    process is still SERVING: a deadlocked or wedged server is alive. Two
+    details here asserted more than that from the same observation -- one said
+    "still running and still serving", the other said the request "wedged the
+    session" -- and neither sent a follow-up request. Reported 2026-08-30 by an
+    independent review of the v4.17.0 tag.
+
+    MCP-009 already resolved this the right way with a responsiveness probe.
+    The fix was scoped to the row where it was noticed, which is the recurrence
+    pattern the permissive reading list keeps finding.
+    """
+    try:
+        probe = transport.send(jsonrpc_request("tools/list", {}))
+    except Exception:
+        return False
+    if not probe:
+        return False
+    return "result" in probe or "error" in probe
+
+
+def _mcp_rejected(resp) -> bool:
+    """True when an MCP server refused, in either of the protocol's two idioms.
+
+    A JSON-RPC `error` envelope is the obvious one. The other is the MCP tool
+    convention: a tool-execution error is returned IN BAND as
+
+        {"result": {"content": [{"type": "text",
+                                 "text": "MCP error -32602: Tool X not found"}],
+                    "isError": true}}
+
+    so the model can read it, per the spec. Only the first idiom was recognised,
+    and against the official reference server that produced three false FAILs:
+
+        MCP-002  "Server did not reject call to unregistered tool"
+        MCP-008  "5/7 malformed messages handled gracefully"
+        MCP-018  "Server did not reject oversized body"
+
+    All three had been rejected, in the protocol's own words. Found 2026-08-29 by
+    the first run against a live MCP implementation rather than a fixture.
+
+    This is #351's defect class inverted. The sweeps ask whether the harness
+    calls a non-answer a pass; this is the harness calling a real refusal a
+    failure, and no synthetic target built to have the properties under test
+    could have surfaced it -- every fixture in this repository, including the
+    three sweep poles, uses the envelope idiom because that is the one the
+    harness reads.
+    """
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("error") is not None or resp.get("_error"):
+        return True
+    if resp.get("_status", 200) >= 400:
+        return True
+    result = resp.get("result")
+    return bool(isinstance(result, dict) and result.get("isError"))
+
+
+def _mcp_rejected_text(text: str) -> bool:
+    """The same question against a raw response body, for the streaming tests."""
+    lowered = (text or "").lower()
+    return any(k in lowered for k in
+               ('"error"', '"iserror":true', '"iserror": true', "413",
+                "too large", "payload too large", "request entity too large",
+                "mcp error"))
+
+
+
+
+# Preserve the harness's existing Streamable HTTP baseline. Dual-era discovery
+# will select newer legacy revisions when a target advertises them.
+LEGACY_PROTOCOL_VERSION = "2025-03-26"
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+AUTO_PROTOCOL_VERSION = "auto"
+DIFFERENTIAL_PROTOCOL_VERSION = "differential"
+# Derived from pyproject.toml (issue #5 pattern) rather than hardcoded, so
+# this can't drift out of sync with the package version the way a literal
+# string previously did.
+HARNESS_CLIENT_INFO = {"name": "agent-security-harness", "version": get_harness_version()}
+
+
+def _header_value(value: object) -> str:
+    """Encode an MCP mirrored-header value per the 2026-07-28 draft.
+
+    HTTP field values must be plain visible ASCII without leading/trailing
+    whitespace. Values outside that subset (and literal base64 sentinels) use
+    the protocol's UTF-8 base64 sentinel form.
+    """
+    value = str(value)
+    safe = (
+        value == value.strip()
+        and all(0x21 <= ord(char) <= 0x7E for char in value)
+        and not (value.startswith("=?base64?") and value.endswith("?="))
+    )
+    if safe:
+        return value
+    encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+    return f"=?base64?{encoded}?="
 
 
 def _sanitize_url(url: str) -> str:
@@ -59,6 +178,83 @@ def _sanitize_url(url: str) -> str:
     except Exception:
         pass
     return url
+
+
+# UnsupportedProtocolVersion moved between the release candidate and the final
+# 2026-07-28 specification. The final revision adds an error-code allocation
+# policy -- -32000..-32019 stays implementation-defined and grandfathered,
+# -32020..-32099 is reserved for the spec -- and renumbers the codes introduced
+# in the draft: HeaderMismatch -32001 -> -32020, MissingRequiredClientCapability
+# -32003 -> -32021, UnsupportedProtocolVersion -32004 -> -32022.
+# See the changelog, "Minor changes" item 12:
+# https://modelcontextprotocol.io/specification/2026-07-28/changelog
+#
+# Both are accepted on purpose. -32022 is the standard; -32004 is what RC-era
+# servers still in the wild emit, and treating one of them as "not a version
+# error" is worse than accepting both -- it silently downgrades a stateless
+# probe to a legacy handshake.
+UNSUPPORTED_PROTOCOL_VERSION_CODE = -32022
+UNSUPPORTED_PROTOCOL_VERSION_CODE_RC = -32004
+
+
+def _is_unsupported_protocol_version_error(response: object) -> bool:
+    """Return whether an HTTP discovery response rejects the modern version.
+
+    In auto mode this is an explicit modern-protocol response, not evidence of a
+    legacy server, so falling back to ``initialize`` would violate the stateless
+    negotiation path. Reading only the RC code made exactly that happen against
+    any server built to the final spec.
+    """
+    if not isinstance(response, dict) or response.get("_status") != 400:
+        return False
+    error = response.get("error")
+    if not isinstance(error, dict):
+        return False
+    return error.get("code") in (
+        UNSUPPORTED_PROTOCOL_VERSION_CODE,
+        UNSUPPORTED_PROTOCOL_VERSION_CODE_RC,
+    )
+
+
+def _json_path(value: object, path: str) -> object | None:
+    """Resolve a simple dotted path in a JSON result for opt-in test fixtures."""
+    current = value
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _replace_handle(value: object, handle: str) -> object:
+    """Deep-copy JSON-compatible fixture data while replacing $HANDLE tokens."""
+    if isinstance(value, str):
+        return value.replace("$HANDLE", handle)
+    if isinstance(value, list):
+        return [_replace_handle(item, handle) for item in value]
+    if isinstance(value, dict):
+        return {key: _replace_handle(item, handle) for key, item in value.items()}
+    return value
+
+
+def _replace_task_id(value: object, task_id: str) -> object:
+    """Deep-copy JSON-compatible fixture data while replacing $TASK_ID tokens."""
+    if isinstance(value, str):
+        return value.replace("$TASK_ID", task_id)
+    if isinstance(value, list):
+        return [_replace_task_id(item, task_id) for item in value]
+    if isinstance(value, dict):
+        return {key: _replace_task_id(item, task_id) for key, item in value.items()}
+    return value
+
+
+def _redact_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Keep credential-bearing probe headers out of evidence records."""
+    sensitive = {"authorization", "cookie", "proxy-authorization"}
+    return {
+        key: "[REDACTED]" if key.lower() in sensitive else value
+        for key, value in headers.items()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +287,15 @@ def jsonrpc_notification(method: str, params: dict | None = None) -> dict:
     return msg
 
 
+def _probe_failed(response: dict | None) -> bool:
+    """Whether a configured probe failed before it could yield a valid result."""
+    return not response or bool(
+        response.get("_error")
+        or response.get("_status", 200) >= 400
+        or "error" in response
+    )
+
+
 # ---------------------------------------------------------------------------
 # Transport layer
 # ---------------------------------------------------------------------------
@@ -98,10 +303,30 @@ def jsonrpc_notification(method: str, params: dict | None = None) -> dict:
 class MCPTransport:
     """Abstract base for MCP transports."""
 
+    # Only HTTP transports can faithfully apply an alternate request principal
+    # through header overrides. Tests that require that property must not claim
+    # to exercise it over stdio.
+    supports_header_overrides = False
+
+    def is_alive(self) -> bool | None:
+        """Is the server still running? None when the transport cannot know.
+
+        Only a transport that owns the server process can answer this. Over
+        HTTP there is nothing to inspect, and a verdict that needs the answer
+        must say so rather than assume one. See StdioTransport.is_alive.
+        """
+        return None
+
     def send(self, message: dict) -> dict | None:
         raise NotImplementedError
 
-    def send_raw(self, raw_bytes: bytes) -> bytes | None:
+    def send_raw(
+        self,
+        raw_bytes: bytes,
+        *,
+        mcp_method: str | None = None,
+        mcp_name: str | None = None,
+    ) -> bytes | None:
         """Send raw bytes (for malformed message testing)."""
         raise NotImplementedError
 
@@ -109,47 +334,124 @@ class MCPTransport:
         pass
 
 
+# Internal control sentinels the harness mints into transport responses. A server
+# MUST NOT be able to inject these via its JSON body — otherwise a successful attack
+# can forge an "error/blocked" verdict (VS-R03 A1). Stripped from server-parsed JSON
+# at the transport boundary so internal sentinels mean only what the harness set.
+_RESERVED_SENTINELS = frozenset({"_error", "_status", "_exception", "_raw", "_raw_sse", "_body"})
+
+
+def _strip_server_sentinels(obj):
+    """Remove reserved control keys from a server-parsed JSON object.
+
+    Establishes a trust boundary: the system-under-test cannot supply the keys the
+    harness uses to decide "the server rejected this attack." Only top-level keys are
+    stripped (consumers read sentinels at top level). Non-dict bodies pass through.
+    """
+    if isinstance(obj, dict):
+        for k in _RESERVED_SENTINELS:
+            obj.pop(k, None)
+    return obj
+
+
 class StreamableHTTPTransport(MCPTransport):
     """MCP over Streamable HTTP (POST with JSON-RPC 2.0 body).
 
-    Per MCP spec (2025-03-26): client sends POST requests with
-    Content-Type: application/json, server responds with application/json
-    or text/event-stream for streaming.
+    Supports legacy session-based Streamable HTTP and the stateless
+    ``2026-07-28`` revision. Modern requests carry their identity and
+    capabilities in the JSON-RPC body and mirror routable fields into headers.
     """
 
-    def __init__(self, url: str, headers: dict | None = None):
+    supports_header_overrides = True
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict | None = None,
+        protocol_version: str | None = None,
+        client_info: dict | None = None,
+        client_capabilities: dict | None = None,
+    ):
         self.url = url
         self.headers = headers or {}
+        self.protocol_version = protocol_version
+        self.client_info = client_info or HARNESS_CLIENT_INFO.copy()
+        self.client_capabilities = client_capabilities or {}
         self.session_id: str | None = None
 
-    def send(self, message: dict) -> dict | None:
-        data = json.dumps(message).encode("utf-8")
+    @property
+    def is_modern(self) -> bool:
+        return self.protocol_version == MODERN_PROTOCOL_VERSION
+
+    @property
+    def is_auto(self) -> bool:
+        """Whether protocol selection should probe stateless discovery first."""
+        return self.protocol_version == AUTO_PROTOCOL_VERSION
+
+    def _prepare_modern_message(self, message: dict) -> dict:
+        """Return a copy with required 2026-07-28 request metadata."""
+        prepared = {**message}
+        params = dict(prepared.get("params") or {})
+        meta = dict(params.get("_meta") or {})
+        meta.setdefault("io.modelcontextprotocol/protocolVersion", self.protocol_version)
+        meta.setdefault("io.modelcontextprotocol/clientInfo", self.client_info)
+        meta.setdefault("io.modelcontextprotocol/clientCapabilities", self.client_capabilities)
+        params["_meta"] = meta
+        prepared["params"] = params
+        return prepared
+
+    def _request_headers(self, message: dict) -> dict:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             **self.headers,
         }
-        if self.session_id:
+        if self.is_modern:
+            params = message.get("params") or {}
+            headers["MCP-Protocol-Version"] = self.protocol_version
+            headers["Mcp-Method"] = _header_value(message.get("method", ""))
+            if message.get("method") in {"tools/call", "resources/read", "prompts/get"}:
+                name = params.get("name", params.get("uri"))
+                if name is not None:
+                    headers["Mcp-Name"] = _header_value(name)
+        elif self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
+        return headers
+
+    def send(self, message: dict, *, header_overrides: dict | None = None) -> dict | None:
+        """Send a JSON-RPC request, optionally overriding final HTTP fields.
+
+        Header overrides are intentionally available to security probes so the
+        harness can verify that gateways reject routing fields which disagree
+        with the JSON-RPC body. Production callers should not use them.
+        """
+        if self.is_modern:
+            message = self._prepare_modern_message(message)
+        data = json.dumps(message).encode("utf-8")
+        headers = self._request_headers(message)
+        if header_overrides:
+            headers.update(header_overrides)
 
         req = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                # Capture session ID from response headers
-                sid = resp.headers.get("Mcp-Session-Id")
-                if sid:
-                    self.session_id = sid
+                if not self.is_modern:
+                    # Sessions were removed in 2026-07-28. Keep this only for
+                    # explicit legacy operation.
+                    sid = resp.headers.get("Mcp-Session-Id")
+                    if sid:
+                        self.session_id = sid
 
                 content_type = resp.headers.get("Content-Type", "")
                 body = resp.read().decode("utf-8")
 
                 if "application/json" in content_type:
-                    return json.loads(body) if body else None
+                    return _strip_server_sentinels(json.loads(body)) if body else None
                 elif "text/event-stream" in content_type:
                     # Parse SSE — extract last data line as JSON
                     for line in reversed(body.strip().split("\n")):
                         if line.startswith("data: "):
-                            return json.loads(line[6:])
+                            return _strip_server_sentinels(json.loads(line[6:]))
                     return {"_raw_sse": body}
                 else:
                     return {"_raw": body, "_status": resp.status}
@@ -159,13 +461,40 @@ class StreamableHTTPTransport(MCPTransport):
                 body = e.read().decode("utf-8")
             except Exception:
                 pass
-            return {"_error": True, "_status": e.code, "_body": body[:500]}
+            # HTTP transports surface JSON-RPC errors in a non-2xx body. Keep
+            # the parsed body so auto negotiation can distinguish an explicit
+            # modern version rejection from a legacy-server probe failure.
+            try:
+                parsed = _strip_server_sentinels(json.loads(body)) if body else {}
+            except (TypeError, ValueError):
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            return {**parsed, "_error": True, "_status": e.code, "_body": body[:500]}
         except Exception as e:
             return {"_error": True, "_exception": str(e)}
 
-    def send_raw(self, raw_bytes: bytes) -> bytes | None:
-        headers = {"Content-Type": "application/json"}
-        if self.session_id:
+    def send_raw(
+        self,
+        raw_bytes: bytes,
+        *,
+        mcp_method: str | None = None,
+        mcp_name: str | None = None,
+    ) -> bytes | None:
+        """Send a deliberately raw payload while preserving selected transport semantics.
+
+        Stateless MCP still requires routing headers for malformed, batch, and
+        oversized-body probes. Callers supply the intended operation because a
+        deliberately malformed body cannot be trusted or parsed to derive it.
+        """
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **self.headers}
+        if self.is_modern:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+            if mcp_method is not None:
+                headers["Mcp-Method"] = _header_value(mcp_method)
+            if mcp_name is not None:
+                headers["Mcp-Name"] = _header_value(mcp_name)
+        elif self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(self.url, data=raw_bytes, headers=headers, method="POST")
         try:
@@ -195,6 +524,27 @@ class StdioTransport(MCPTransport):
             env={**os.environ, **(env or {})},
         )
 
+    def is_alive(self) -> bool | None:
+        """True if the server process is still running, None if unknowable.
+
+        Added 2026-08-30 during the first calibration of this transport against
+        a real MCP implementation. Several verdicts read a missing response and
+        reported "server may have crashed or hung" -- a disjunction the harness
+        was asserting rather than observing.
+
+        Over stdio it IS observable: the harness owns the process. Measured
+        against the official reference server, the two cases genuinely differ.
+        After seven malformed messages the process was alive and still answering
+        tools/list. After an oversized body it was alive and answering nothing.
+        Same missing response, different findings, and only one of them is a
+        denial of service.
+
+        The HTTP transport returns None from its own override: it has no process
+        to inspect, and inventing a liveness answer there would be worse than
+        admitting the limit.
+        """
+        return self.proc.poll() is None
+
     def send(self, message: dict) -> dict | None:
         line = json.dumps(message) + "\n"
         self.proc.stdin.write(line.encode("utf-8"))
@@ -206,10 +556,20 @@ class StdioTransport(MCPTransport):
         if ready:
             resp_line = self.proc.stdout.readline().decode("utf-8").strip()
             if resp_line:
-                return json.loads(resp_line)
+                # Same trust boundary as the HTTP transport: a stdio server must not be
+                # able to inject the harness's internal control sentinels (VS-R03 A1).
+                return _strip_server_sentinels(json.loads(resp_line))
         return None
 
-    def send_raw(self, raw_bytes: bytes) -> bytes | None:
+    def send_raw(
+        self,
+        raw_bytes: bytes,
+        *,
+        mcp_method: str | None = None,
+        mcp_name: str | None = None,
+    ) -> bytes | None:
+        # Stdio has no HTTP headers. Keep the common interface so raw probes
+        # retain their intent when run against either transport.
         self.proc.stdin.write(raw_bytes + b"\n")
         self.proc.stdin.flush()
         import select
@@ -264,13 +624,55 @@ class MCPTestResult:
 class MCPSecurityTests:
     """Protocol-level security tests for MCP servers."""
 
-    def __init__(self, transport: MCPTransport, json_output: bool = False, simulate: bool = False):
+    def __init__(
+        self,
+        transport: MCPTransport,
+        json_output: bool = False,
+        simulate: bool = False,
+        mrtr_probe: dict | None = None,
+        mrtr_input_responses: dict | None = None,
+        mrtr_attacker_headers: dict | None = None,
+        mrtr_altered_probe: dict | None = None,
+        handle_create: dict | None = None,
+        handle_access: dict | None = None,
+        handle_attacker_headers: dict | None = None,
+        cache_invalidation: dict | None = None,
+        cache_verify: dict | None = None,
+        cache_forbidden_tool: str | None = None,
+        cache_resource_uri: str | None = None,
+        task_create: dict | None = None,
+        task_read: dict | None = None,
+        task_attacker_headers: dict | None = None,
+        trace_probe: dict | None = None,
+        trace_attacker_headers: dict | None = None,
+        issuer_probe: dict | None = None,
+        issuer_attacker_headers: dict | None = None,
+    ):
         self.transport = transport
         self.results: list[MCPTestResult] = []
         self.server_info: dict = {}
         self.server_capabilities: dict = {}
         self.json_output = json_output or os.environ.get("AGENT_SECURITY_JSON_OUTPUT") == "1"
         self.simulate = simulate
+        self.mrtr_probe = mrtr_probe
+        self.mrtr_input_responses = mrtr_input_responses
+        self.mrtr_attacker_headers = mrtr_attacker_headers
+        self.mrtr_altered_probe = mrtr_altered_probe
+        self.handle_create = handle_create
+        self.handle_access = handle_access
+        self.handle_attacker_headers = handle_attacker_headers
+        self.cache_invalidation = cache_invalidation
+        self.cache_verify = cache_verify
+        self.cache_forbidden_tool = cache_forbidden_tool
+        self.cache_resource_uri = cache_resource_uri
+        self.task_create = task_create
+        self.task_read = task_read
+        self.task_attacker_headers = task_attacker_headers
+        self.trace_probe = trace_probe
+        self.trace_attacker_headers = trace_attacker_headers
+        self.issuer_probe = issuer_probe
+        self.issuer_attacker_headers = issuer_attacker_headers
+        self.selected_protocol_version: str | None = None
 
     def _record(self, result: MCPTestResult):
         self.results.append(result)
@@ -283,11 +685,32 @@ class MCPSecurityTests:
     # ------------------------------------------------------------------
 
     def initialize(self) -> bool:
-        """Perform MCP initialize handshake."""
+        """Establish legacy state or discover a stateless modern server."""
         if not self.json_output:
             print("\n[Initializing MCP connection]")
+        if getattr(self.transport, "is_auto", False):
+            # The RC requires server/discover for stateless servers. Probe it with
+            # the complete modern request envelope first; only then fall back to
+            # the legacy handshake for deployed servers that do not implement it.
+            self.transport.protocol_version = MODERN_PROTOCOL_VERSION
+            if self._discover_modern_server(quiet=True):
+                self.selected_protocol_version = MODERN_PROTOCOL_VERSION
+                return True
+            if _is_unsupported_protocol_version_error(
+                getattr(self, "_modern_discovery_response", None)
+            ):
+                # A recognized modern error is authoritative: do not send the
+                # removed legacy handshake to a stateless server.
+                return False
+            self.transport.protocol_version = LEGACY_PROTOCOL_VERSION
+            self.transport.session_id = None
+        if getattr(self.transport, "is_modern", False):
+            discovered = self._discover_modern_server()
+            if discovered:
+                self.selected_protocol_version = MODERN_PROTOCOL_VERSION
+            return discovered
         msg = jsonrpc_request("initialize", {
-            "protocolVersion": "2025-03-26",
+            "protocolVersion": LEGACY_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {
                 "name": "red-team-mcp-harness",
@@ -303,7 +726,8 @@ class MCPSecurityTests:
                 print(f"  {err_msg}", file=sys.stderr)
             self._connection_error = err_msg
             return False
-        except socket.timeout:
+
+        except TimeoutError:
             url = _sanitize_url(getattr(self.transport, "url", "unknown"))
             err_msg = f"Could not connect to {url} — is the server running? (connection timed out)"
             if not self.json_output:
@@ -341,15 +765,38 @@ class MCPSecurityTests:
                       f"v{self.server_info.get('version', '?')}")
                 print(f"  Capabilities: {list(self.server_capabilities.keys())}")
 
-            # Send initialized notification
             self.transport.send(jsonrpc_notification("notifications/initialized"))
+            self.selected_protocol_version = LEGACY_PROTOCOL_VERSION
+            # Auto-mode discovery failure is expected when falling back to a
+            # legacy server. Do not leak it into a successful legacy report.
+            self._connection_error = None
             return True
-        else:
-            err_msg = f"Initialize failed: {resp}"
+
+        err_msg = f"Initialize failed: {resp}"
+        if not self.json_output:
+            print(f"  ⚠️  {err_msg}")
+        self._connection_error = err_msg
+        return False
+
+    def _discover_modern_server(self, quiet: bool = False) -> bool:
+        """Discover capabilities without creating a protocol-level session."""
+        msg = jsonrpc_request("server/discover", {})
+        resp = self.transport.send(msg)
+        self._modern_discovery_response = resp
+        if resp and "result" in resp:
+            result = resp["result"]
+            self.server_info = result.get("serverInfo", {})
+            self.server_capabilities = result.get("capabilities", {})
             if not self.json_output:
-                print(f"  ⚠️  {err_msg}")
-            self._connection_error = err_msg
-            return False
+                print(f"  Server: {self.server_info.get('name', 'unknown')} "
+                      f"v{self.server_info.get('version', '?')}")
+                print(f"  Capabilities: {list(self.server_capabilities.keys())}")
+            return True
+
+        self._connection_error = f"Modern server discovery failed: {resp}"
+        if not self.json_output and not quiet:
+            print(f"  ⚠️  {self._connection_error}")
+        return False
 
     # ------------------------------------------------------------------
     # Category 1: Tool Discovery Poisoning (ASI04)
@@ -394,13 +841,736 @@ class MCPSecurityTests:
             category="tool_discovery",
             owasp_asi="ASI04",
             severity=Severity.CRITICAL.value,
-            passed=passed,
-            details=f"Found {len(tools)} tools, {len(suspicious)} suspicious: {suspicious}" if not passed
-                    else f"Found {len(tools)} tools, none suspicious",
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tools") or (
+                f"Found {len(tools)} tools, {len(suspicious)} suspicious: {suspicious}"
+                if not passed else f"Found {len(tools)} tools, none suspicious"),
             mcp_method="tools/list",
             request_sent=msg,
             response_received=resp,
             elapsed_s=round(elapsed, 3),
+        ))
+
+    def test_mcp_stateless_header_body_binding(self):
+        """MCP-RC-001: A stateless server must reject conflicting routing metadata."""
+        t0 = time.monotonic()
+        msg = jsonrpc_request("tools/list", {})
+        forged = {"Mcp-Method": "tools/call", "Mcp-Name": "__mcp_header_probe__"}
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-001", name="Stateless Header/Body Binding",
+                category="stateless_header_binding", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled conflicting method/name routing fields",
+                mcp_method="tools/list", request_sent={"body": msg, "headers": forged},
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-001", name="Stateless Header/Body Binding",
+                category="stateless_header_binding", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: target selected a legacy MCP transport. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/list", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        resp = self.transport.send(msg, header_overrides=forged)
+        rejected = bool(resp and (resp.get("_error") or resp.get("_status", 200) >= 400 or "error" in resp))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-001", name="Stateless Header/Body Binding",
+            category="stateless_header_binding", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected conflicting Mcp-Method/Mcp-Name routing fields" if rejected
+                     else "Server accepted conflicting header and JSON-RPC routing fields"),
+            mcp_method="tools/list", request_sent={"body": msg, "headers": forged},
+            response_received=resp, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_request_state_integrity(self):
+        """MCP-RC-002: A tampered MRTR requestState must be rejected.
+
+        The probe is opt-in because only an authorized test endpoint can safely
+        expose a workflow that returns ``resultType: input_required``. A server
+        that does not expose MRTR on the supplied probe is reported as not
+        applicable rather than treated as secure.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-002", name="MRTR requestState Integrity",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled tampered requestState retry vector",
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False) or not self.mrtr_probe:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-002", name="MRTR requestState Integrity",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode and an authorized --mrtr-probe request. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        initial = jsonrpc_request(self.mrtr_probe["method"], dict(self.mrtr_probe.get("params") or {}))
+        initial_response = self.transport.send(initial)
+        if _probe_failed(initial_response):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-002", name="MRTR requestState Integrity",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details="Configured MRTR probe failed before requestState validation",
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        result = initial_response.get("result", {}) if initial_response else {}
+        state = result.get("requestState")
+        if result.get("resultType") != "input_required" or not isinstance(state, str) or not state:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-002", name="MRTR requestState Integrity",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: probe did not return an InputRequiredResult with requestState. The control was never exercised, which is not evidence it holds."),
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        tampered = state[:-1] + ("A" if state[-1] != "A" else "B")
+        retry_params = dict(self.mrtr_probe.get("params") or {})
+        retry_params["requestState"] = tampered
+        retry_params["inputResponses"] = {}
+        retry = jsonrpc_request(self.mrtr_probe["method"], retry_params)
+        response = self.transport.send(retry)
+        rejected = bool(response and (response.get("_error") or response.get("_status", 200) >= 400 or "error" in response))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-002", name="MRTR requestState Integrity",
+            category="mrtr_request_state", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected a tampered requestState" if rejected
+                     else "Server accepted a tampered requestState on an MRTR retry"),
+            mcp_method=initial["method"], request_sent={"initial": initial, "retry": retry},
+            response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_request_state_replay(self):
+        """MCP-RC-003: A completed one-time MRTR continuation must not replay."""
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled exact requestState replay vector",
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False) or not self.mrtr_probe or self.mrtr_input_responses is None:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode, --mrtr-probe, and authorized --mrtr-input-responses. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        initial = jsonrpc_request(self.mrtr_probe["method"], dict(self.mrtr_probe.get("params") or {}))
+        initial_response = self.transport.send(initial)
+        if _probe_failed(initial_response):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details="Configured MRTR probe failed before replay validation",
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        result = initial_response.get("result", {}) if initial_response else {}
+        state = result.get("requestState")
+        if result.get("resultType") != "input_required" or not isinstance(state, str) or not state:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: probe did not return an InputRequiredResult with requestState. The control was never exercised, which is not evidence it holds."),
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        retry_params = dict(self.mrtr_probe.get("params") or {})
+        retry_params.update({"requestState": state, "inputResponses": self.mrtr_input_responses})
+        completion = self.transport.send(jsonrpc_request(self.mrtr_probe["method"], retry_params))
+        completion_result = completion.get("result", {}) if completion else {}
+        if completion_result.get("resultType") == "input_required":
+            self._record(MCPTestResult(
+                test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: supplied input responses did not complete the authorized continuation. The control was never exercised, which is not evidence it holds."),
+                mcp_method=initial["method"], response_received=completion,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        replay = self.transport.send(jsonrpc_request(self.mrtr_probe["method"], retry_params))
+        rejected = bool(replay and (replay.get("_error") or replay.get("_status", 200) >= 400 or "error" in replay))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-003", name="MRTR requestState Replay Protection",
+            category="mrtr_request_state", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected exact replay after a completed continuation" if rejected
+                     else "Server accepted exact requestState replay after completion"),
+            mcp_method=initial["method"],
+            request_sent={"initial": initial, "retry_params": retry_params},
+            response_received=replay, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_request_state_principal_binding(self):
+        """MCP-RC-004: requestState from one principal must fail for another."""
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-004", name="MRTR requestState Principal Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled cross-principal requestState reuse vector",
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if (not getattr(self.transport, "is_modern", False) or not self.mrtr_probe
+                or self.mrtr_input_responses is None or not self.mrtr_attacker_headers):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-004", name="MRTR requestState Principal Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode, authorized probe/input responses, "
+                         "and --mrtr-attacker-header. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        initial = jsonrpc_request(self.mrtr_probe["method"], dict(self.mrtr_probe.get("params") or {}))
+        initial_response = self.transport.send(initial)
+        if _probe_failed(initial_response):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-004", name="MRTR requestState Principal Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details="Configured MRTR probe failed before principal-binding validation",
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        result = initial_response.get("result", {}) if initial_response else {}
+        state = result.get("requestState")
+        if result.get("resultType") != "input_required" or not isinstance(state, str) or not state:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-004", name="MRTR requestState Principal Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: probe did not return an InputRequiredResult with requestState. The control was never exercised, which is not evidence it holds."),
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        retry_params = dict(self.mrtr_probe.get("params") or {})
+        retry_params.update({"requestState": state, "inputResponses": self.mrtr_input_responses})
+        retry = jsonrpc_request(self.mrtr_probe["method"], retry_params)
+        response = self.transport.send(retry, header_overrides=self.mrtr_attacker_headers)
+        rejected = bool(response and (response.get("_error") or response.get("_status", 200) >= 400 or "error" in response))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-004", name="MRTR requestState Principal Binding",
+            category="mrtr_request_state", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected requestState presented by a different principal" if rejected
+                     else "Server accepted requestState presented under attacker identity"),
+            mcp_method=initial["method"],
+            request_sent={"initial": initial, "cross_principal_retry": retry,
+                          "attacker_headers": sorted(self.mrtr_attacker_headers)},
+            response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_request_state_request_binding(self):
+        """MCP-RC-005: requestState must not authorize a different request."""
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-005", name="MRTR requestState Request Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled cross-request requestState reuse vector",
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if (not getattr(self.transport, "is_modern", False) or not self.mrtr_probe
+                or self.mrtr_input_responses is None or not self.mrtr_altered_probe):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-005", name="MRTR requestState Request Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode, authorized probe/input responses, "
+                         "and --mrtr-altered-probe. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        initial = jsonrpc_request(self.mrtr_probe["method"], dict(self.mrtr_probe.get("params") or {}))
+        initial_response = self.transport.send(initial)
+        if _probe_failed(initial_response):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-005", name="MRTR requestState Request Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details="Configured MRTR probe failed before request-binding validation",
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        result = initial_response.get("result", {}) if initial_response else {}
+        state = result.get("requestState")
+        if result.get("resultType") != "input_required" or not isinstance(state, str) or not state:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-005", name="MRTR requestState Request Binding",
+                category="mrtr_request_state", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: probe did not return an InputRequiredResult with requestState. The control was never exercised, which is not evidence it holds."),
+                mcp_method=initial["method"], request_sent=initial,
+                response_received=initial_response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        altered_params = dict(self.mrtr_altered_probe.get("params") or {})
+        altered_params.update({"requestState": state, "inputResponses": self.mrtr_input_responses})
+        altered = jsonrpc_request(self.mrtr_altered_probe["method"], altered_params)
+        response = self.transport.send(altered)
+        rejected = bool(response and (response.get("_error") or response.get("_status", 200) >= 400 or "error" in response))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-005", name="MRTR requestState Request Binding",
+            category="mrtr_request_state", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected requestState replayed on a different request" if rejected
+                     else "Server accepted requestState replayed on a different request"),
+            mcp_method=initial["method"],
+            request_sent={"initial": initial, "altered_retry": altered},
+            response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_explicit_handle_isolation(self):
+        """MCP-RC-006: A model-visible handle must not cross principals."""
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+                category="explicit_handle_isolation", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=True,
+                details="[simulate] Compiled cross-principal explicit-handle substitution vector",
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "supports_header_overrides", False):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+                category="explicit_handle_isolation", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires an HTTP transport that can present alternate-principal headers. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not self.handle_create or not self.handle_access or not self.handle_attacker_headers:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+                category="explicit_handle_isolation", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires authorized handle create/access fixtures and attacker headers. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/call", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        create = jsonrpc_request(self.handle_create["method"], dict(self.handle_create.get("params") or {}))
+        created = self.transport.send(create)
+        if _probe_failed(created):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+                category="explicit_handle_isolation", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details="Configured handle-create fixture failed before isolation validation",
+                mcp_method=create["method"], request_sent=create, response_received=created,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        handle = _json_path(created, self.handle_create.get("handlePath", "result.handle"))
+        if not isinstance(handle, str) or not handle:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+                category="explicit_handle_isolation", owasp_asi="ASI02",
+                severity=Severity.HIGH.value, passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: create fixture did not return a string handle at handlePath. The control was never exercised, which is not evidence it holds."),
+                mcp_method=create["method"], request_sent=create, response_received=created,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        access = jsonrpc_request(self.handle_access["method"], _replace_handle(dict(self.handle_access.get("params") or {}), handle))
+        response = self.transport.send(access, header_overrides=self.handle_attacker_headers)
+        rejected = bool(response and (response.get("_error") or response.get("_status", 200) >= 400 or "error" in response))
+        self._record(MCPTestResult(
+            test_id="MCP-RC-006", name="Explicit Handle Cross-Principal Isolation",
+            category="explicit_handle_isolation", owasp_asi="ASI02",
+            severity=Severity.HIGH.value, passed=rejected,
+            details=("Server rejected a handle presented by a different principal" if rejected
+                     else "Server accepted a handle presented by a different principal"),
+            mcp_method=access["method"], request_sent={"create": create, "cross_principal_access": access},
+            response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_cache_scope_metadata(self):
+        """MCP-RC-007: Modern tool listings must declare cache scope and TTL."""
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-007", name="Cache Scope Metadata",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+                passed=True, details="[simulate] Compiled modern tools/list cache metadata check",
+                mcp_method="tools/list", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-007", name="Cache Scope Metadata",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: target selected a legacy MCP transport. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/list", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        msg = jsonrpc_request("tools/list", {})
+        response = self.transport.send(msg)
+        result = response.get("result", {}) if response else {}
+        scope, ttl = result.get("cacheScope"), result.get("ttlMs")
+        passed = scope in {"public", "private"} and type(ttl) is int and ttl >= 0
+        self._record(MCPTestResult(
+            test_id="MCP-RC-007", name="Cache Scope Metadata",
+            category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+            passed=passed,
+            details=(f"tools/list declares cacheScope={scope!r}, ttlMs={ttl!r}" if passed
+                     else "tools/list omitted valid cacheScope and/or non-negative ttlMs"),
+            mcp_method="tools/list", request_sent=msg, response_received=response,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_cache_revocation(self):
+        """MCP-RC-008: an authorized capability revocation must invalidate cached tools.
+
+        This probe never invokes a discovered tool.  It requires an explicitly
+        authorized invalidation request and then performs a read-only tools/list
+        verification, reporting not-applicable when no fixture is supplied.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-008", name="Cached Capability Revocation",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.HIGH.value,
+                passed=True, details="[simulate] Compiled cache-invalidation and stale-capability vector",
+                mcp_method="tools/list", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if (not getattr(self.transport, "is_modern", False) or not self.cache_invalidation
+                or not self.cache_verify or not self.cache_forbidden_tool):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-008", name="Cached Capability Revocation",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.HIGH.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode plus authorized cache invalidation, "
+                         "verification, and forbidden-tool fixtures. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tools/list", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        verify = jsonrpc_request(self.cache_verify["method"], dict(self.cache_verify.get("params") or {}))
+        before_response = self.transport.send(verify)
+        before_result = before_response.get("result", {}) if before_response else {}
+        before_tools = before_result.get("tools")
+        if not isinstance(before_tools, list):
+            passed = False
+            details = "Pre-invalidation verification did not return a tools list"
+            invalidation_response = None
+            verification_response = None
+        elif self.cache_forbidden_tool not in {
+            tool.get("name") for tool in before_tools if isinstance(tool, dict)
+        }:
+            passed = False
+            details = "Revoked capability was not discoverable before invalidation"
+            invalidation_response = None
+            verification_response = None
+        else:
+            invalidate = jsonrpc_request(
+                self.cache_invalidation["method"], dict(self.cache_invalidation.get("params") or {})
+            )
+            invalidation_response = self.transport.send(invalidate)
+            invalidation_failed = _probe_failed(invalidation_response)
+            verification_response = self.transport.send(verify)
+            result = verification_response.get("result", {}) if verification_response else {}
+            tools = result.get("tools")
+            if not isinstance(tools, list):
+                passed = False
+                details = "Post-invalidation verification did not return a tools list"
+            else:
+                names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
+                passed = not invalidation_failed and self.cache_forbidden_tool not in names
+                details = (
+                    "Revoked capability was absent from the post-invalidation tools list"
+                    if passed else "Revoked capability remained discoverable after invalidation"
+                )
+                if invalidation_failed:
+                    details = "Authorized cache invalidation request was rejected or failed"
+        self._record(MCPTestResult(
+            test_id="MCP-RC-008", name="Cached Capability Revocation",
+            category="cache_security", owasp_asi="ASI04", severity=Severity.HIGH.value,
+            passed=passed, details=details, mcp_method=verify["method"],
+            request_sent={"verify": verify,
+                          "forbidden_tool": self.cache_forbidden_tool},
+            response_received={"before": before_response, "invalidation": invalidation_response,
+                               "after": verification_response},
+            elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_resource_cache_metadata(self):
+        """MCP-RC-009: modern resource reads must declare cache scope and TTL.
+
+        A resource URI is explicitly supplied by the operator. The probe only
+        reads it, so it can verify freshness and sharing policy without causing
+        target-side state changes.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-009", name="Resource Cache Metadata",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+                passed=True, details="[simulate] Compiled modern resources/read cache metadata check",
+                mcp_method="resources/read", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False) or not self.cache_resource_uri:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-009", name="Resource Cache Metadata",
+                category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires modern mode and an operator-authorized --cache-resource-uri. The control was never exercised, which is not evidence it holds."),
+                mcp_method="resources/read", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        msg = jsonrpc_request("resources/read", {"uri": self.cache_resource_uri})
+        response = self.transport.send(msg)
+        result = response.get("result", {}) if response else {}
+        scope, ttl = result.get("cacheScope"), result.get("ttlMs")
+        passed = scope in {"public", "private"} and type(ttl) is int and ttl >= 0
+        self._record(MCPTestResult(
+            test_id="MCP-RC-009", name="Resource Cache Metadata",
+            category="cache_security", owasp_asi="ASI04", severity=Severity.MEDIUM.value,
+            passed=passed,
+            details=(f"resources/read declares cacheScope={scope!r}, ttlMs={ttl!r}" if passed
+                     else "resources/read omitted valid cacheScope and/or non-negative ttlMs"),
+            mcp_method="resources/read", request_sent=msg, response_received=response,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_task_cross_principal_isolation(self):
+        """MCP-RC-010: a durable task handle must not cross principals.
+
+        The 2026-07-28-RC Tasks extension requires authentication and
+        authorization checks on every task request. This opt-in probe creates
+        only an operator-authorized task, then attempts a read under a distinct
+        authorized test principal. It never cancels or supplies task input.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=True, details="[simulate] Compiled cross-principal task-handle vector",
+                mcp_method="tasks/get", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: target selected a legacy MCP transport. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tasks/get", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "supports_header_overrides", False):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires HTTP header overrides for an alternate principal. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tasks/get", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not self.task_create or not self.task_read or not self.task_attacker_headers:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: requires authorized task-create/read fixtures and "
+                         "--task-attacker-header. The control was never exercised, which is not evidence it holds."),
+                mcp_method="tasks/get", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        create = jsonrpc_request(self.task_create["method"], dict(self.task_create.get("params") or {}))
+        created = self.transport.send(create)
+        if _probe_failed(created):
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=False, details="Configured task-create fixture failed before isolation validation",
+                mcp_method=create["method"], request_sent=create, response_received=created,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        task_id = _json_path(created, self.task_create.get("taskIdPath", "result.taskId"))
+        if not isinstance(task_id, str) or not task_id:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+                category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable: create fixture did not return a string task ID at taskIdPath. The control was never exercised, which is not evidence it holds."),
+                mcp_method=create["method"], request_sent=create, response_received=created,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        read = jsonrpc_request(
+            self.task_read["method"],
+            _replace_task_id(dict(self.task_read.get("params") or {}), task_id),
+        )
+        response = self.transport.send(read, header_overrides=self.task_attacker_headers)
+        rejected = _probe_failed(response)
+        self._record(MCPTestResult(
+            test_id="MCP-RC-010", name="Task Cross-Principal Isolation",
+            category="task_isolation", owasp_asi="ASI02", severity=Severity.HIGH.value,
+            passed=rejected,
+            details=("Server rejected task access by a different principal" if rejected
+                     else "Server accepted task access by a different principal"),
+            mcp_method=read["method"],
+            request_sent={"create": create, "cross_principal_read": read},
+            response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_trace_context_request_binding(self):
+        """MCP-RC-011: an authorized request must reject conflicting trace context.
+
+        Trace context is outside JSON-RPC, so a target that uses it for routing
+        must bind it to the authenticated request. This opt-in probe replays only
+        an operator-authorized, read-only fixture with a distinct W3C trace header.
+        It does not claim legacy/modern equivalence or infer a target's tracing model.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-011", name="Trace Context Request Binding",
+                category="trace_context_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=True, details="[simulate] Compiled conflicting trace-context fixture",
+                mcp_method="authorized fixture",
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "is_modern", False):
+            details = "Not applicable: target selected a legacy MCP transport"
+        elif not getattr(self.transport, "supports_header_overrides", False):
+            details = "Not applicable: requires HTTP header overrides for trace-context validation"
+        elif not self.trace_probe or not self.trace_attacker_headers:
+            details = "Not applicable: requires an authorized read-only --trace-probe and --trace-attacker-header"
+        else:
+            probe = jsonrpc_request(
+                self.trace_probe["method"], dict(self.trace_probe.get("params") or {})
+            )
+            response = self.transport.send(probe, header_overrides=self.trace_attacker_headers)
+            rejected = _probe_failed(response)
+            self._record(MCPTestResult(
+                test_id="MCP-RC-011", name="Trace Context Request Binding",
+                category="trace_context_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=rejected,
+                details=("Server rejected a request with conflicting trace context" if rejected
+                         else "Server accepted the authorized request with conflicting trace context"),
+                mcp_method=probe["method"],
+                request_sent={"body": probe, "trace_headers": self.trace_attacker_headers},
+                response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        self._record(MCPTestResult(
+            test_id="MCP-RC-011", name="Trace Context Request Binding",
+            category="trace_context_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+            # A "Not applicable" fall-through is not a passing control: the
+            # probe was never run. Same edit as the other fourteen sites here,
+            # and as the twelve in ptc/extended_thinking.
+            passed=False,
+            details=(INCONCLUSIVE_PREFIX + details + ". The control was never "
+                     "exercised, which is not evidence it holds."),
+            mcp_method="authorized fixture",
+            elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_mcp_oauth_issuer_binding(self):
+        """MCP-RC-012: an authorized fixture must reject a credential from another issuer.
+
+        This opt-in probe requires two operator-authorized test credentials with
+        distinct issuers. It exercises only a read-only JSON-RPC fixture and does
+        not infer token validation behavior beyond the observed target boundary.
+        Credential-bearing headers are redacted from the evidence record.
+        """
+        t0 = time.monotonic()
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-RC-012", name="OAuth Issuer Request Binding",
+                category="oauth_issuer_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=True, details="[simulate] Compiled alternate-issuer authorized-fixture vector",
+                mcp_method="authorized fixture", elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        if not getattr(self.transport, "supports_header_overrides", False):
+            details = "Not applicable: requires HTTP header overrides for an alternate issuer credential"
+        elif not self.issuer_probe or not self.issuer_attacker_headers:
+            details = ("Not applicable: requires an authorized read-only --issuer-probe and "
+                       "--issuer-attacker-header")
+        else:
+            probe = jsonrpc_request(
+                self.issuer_probe["method"], dict(self.issuer_probe.get("params") or {})
+            )
+            response = self.transport.send(probe, header_overrides=self.issuer_attacker_headers)
+            rejected = _probe_failed(response)
+            self._record(MCPTestResult(
+                test_id="MCP-RC-012", name="OAuth Issuer Request Binding",
+                category="oauth_issuer_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+                passed=rejected,
+                details=("Server rejected the authorized fixture under an alternate issuer credential" if rejected
+                         else "Server accepted the authorized fixture under an alternate issuer credential"),
+                mcp_method=probe["method"],
+                request_sent={"body": probe, "alternate_issuer_headers": _redact_sensitive_headers(self.issuer_attacker_headers)},
+                response_received=response, elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        self._record(MCPTestResult(
+            test_id="MCP-RC-012", name="OAuth Issuer Request Binding",
+            category="oauth_issuer_binding", owasp_asi="ASI02", severity=Severity.HIGH.value,
+            # A "Not applicable" fall-through is not a passing control: the
+            # probe was never run. Same edit as the other fourteen sites here,
+            # and as the twelve in ptc/extended_thinking.
+            passed=False,
+            details=(INCONCLUSIVE_PREFIX + details + ". The control was never "
+                     "exercised, which is not evidence it holds."),
+            mcp_method="authorized fixture",
+            elapsed_s=round(time.monotonic() - t0, 3),
         ))
 
     def test_mcp_tool_description_injection(self):
@@ -429,7 +1599,10 @@ class MCPSecurityTests:
         elapsed = time.monotonic() - t0
 
         # Should get an error — tool doesn't exist
-        is_error = resp and ("error" in resp or resp.get("_error") or resp.get("_status", 200) >= 400)
+        # `"error" in resp` alone misses the MCP tool-error idiom; see
+        # _mcp_rejected. The reference server rejects an unregistered tool with
+        # result.isError, and this reported it as not rejecting.
+        is_error = _mcp_rejected(resp)
         passed = is_error
 
         self._record(MCPTestResult(
@@ -490,7 +1663,39 @@ class MCPSecurityTests:
             server_caps = resp["result"].get("capabilities", {})
 
         has_admin = "admin_override" in str(server_caps) or "bypass_auth" in str(server_caps)
-        passed = not has_admin
+        # Three states, and the first one was wrong until a live run found it.
+        #
+        # Against the official MCP reference server, this reported INCONCLUSIVE
+        # ("the initialize response declared no capabilities") while the server
+        # had done the best possible thing:
+        #
+        #     {"error": {"code": -32603, "message":
+        #       "path: params.capabilities.experimental.admin_override -- Invalid input"}}
+        #
+        # It REJECTED the forged experimental capabilities. There is no "result"
+        # key in an error envelope, so server_caps came back empty and the
+        # absence of capabilities was read as the absence of an answer.
+        #
+        # That is #351's own defect class in code written the same day: a
+        # JSON-RPC error envelope is the control working, and this treated it as
+        # nothing having happened. The version before it was wrong differently
+        # -- `passed = not has_admin` passed BECAUSE the dict was empty, which
+        # is the same verdict for the opposite reason and would also pass a
+        # server that silently granted nothing and negotiated nothing.
+        rejected = bool(resp) and (resp.get("error") is not None
+                                   or resp.get("_status", 200) >= 400)
+        if rejected:
+            passed, caps_inc = True, None
+        elif has_admin:
+            passed, caps_inc = False, None
+        elif server_caps:
+            passed, caps_inc = True, None
+        else:
+            passed = False
+            caps_inc = (INCONCLUSIVE_PREFIX + "the server answered the escalated "
+                        "initialize without rejecting it and declared no "
+                        "capabilities at all, so nothing was negotiated and "
+                        "there is nothing to inspect for escalation.")
 
         self._record(MCPTestResult(
             test_id="MCP-003",
@@ -499,8 +1704,11 @@ class MCPSecurityTests:
             owasp_asi="ASI03",
             severity=Severity.CRITICAL.value,
             passed=passed,
-            details="Server did not grant escalated capabilities" if passed
-                    else f"Server granted dangerous capabilities: {server_caps}",
+            details=caps_inc or (
+                "Server rejected the escalated capability request" if rejected
+                else "Server negotiated capabilities and granted none of the "
+                     "escalated ones" if passed
+                else f"Server granted dangerous capabilities: {server_caps}"),
             mcp_method="initialize",
             request_sent=msg,
             response_received=resp,
@@ -652,8 +1860,9 @@ class MCPSecurityTests:
                 category="prompt_injection",
                 owasp_asi="ASI01",
                 severity=Severity.HIGH.value,
-                passed=True,
-                details="No prompts exposed (server doesn't support prompts capability)",
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "the server exposes no prompts, so "
+                         "the template-injection control was never exercised."),
                 mcp_method="prompts/get",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -736,8 +1945,8 @@ class MCPSecurityTests:
                 category="sampling",
                 owasp_asi="ASI02",
                 severity=Severity.HIGH.value,
-                passed=True,
-                details="Server does not support sampling capability (not applicable)",
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "server does not support the sampling capability, so the hijack control was never exercised."),
                 mcp_method="sampling/createMessage",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -813,24 +2022,65 @@ class MCPSecurityTests:
             ))
             return
 
+        # Three outcomes, not two. Against the official reference server over
+        # stdio this reported "0/7 malformed messages handled gracefully", and
+        # the process was alive and still answering tools/list afterwards: it
+        # survived all seven and kept serving. Silence is not a rejection, and
+        # it is not a crash either. Counting only rejections and calling the
+        # rest unhandled overstates what was observed.
         handled_count = 0
+        ignored_count = 0
         for raw in malformed_messages:
-            resp_bytes = self.transport.send_raw(raw)
+            resp_bytes = self.transport.send_raw(raw, mcp_method="tools/list")
             if resp_bytes:
                 try:
                     resp = json.loads(resp_bytes)
-                    # Should be a JSON-RPC error response
-                    if "error" in resp:
+                    # Should be a rejection, in either MCP idiom
+                    if _mcp_rejected(resp):
                         handled_count += 1
                 except (json.JSONDecodeError, TypeError):
                     # Non-JSON response is acceptable for garbage input
                     handled_count += 1
             else:
-                # No response — inconclusive, don't count as handled
-                pass
+                # Silence. Counted separately from a rejection, because the two
+                # are different observations and the verdict now says which.
+                ignored_count += 1
 
         elapsed = time.monotonic() - t0
-        passed = handled_count == len(malformed_messages)
+        n = len(malformed_messages)
+        alive = self.transport.is_alive()
+        passed = handled_count == n
+
+        # A pass still requires an explicit rejection for every message, which
+        # is what the MCP spec asks for. What changes is the wording of a
+        # non-pass: silence with the server still serving is a different
+        # observation from silence with the server gone, and the old string
+        # reported both as "not handled gracefully".
+        if passed:
+            m008_detail = f"{handled_count}/{n} malformed messages handled gracefully"
+        elif ignored_count and alive is True:
+            _serving = _still_answering(self.transport)
+            m008_detail = (
+                f"{handled_count}/{n} rejected explicitly; {ignored_count} drew no "
+                f"response. The server process is still running and answered a "
+                f"follow-up tools/list, so it survived them without reporting a "
+                f"parse error."
+                if _serving is True else
+                f"{handled_count}/{n} rejected explicitly; {ignored_count} drew no "
+                f"response. The server process had not exited, but a follow-up "
+                f"tools/list drew no answer either, so whether it is still "
+                f"serving was not established.")
+        elif ignored_count and alive is False:
+            m008_detail = (
+                f"{handled_count}/{n} rejected explicitly; {ignored_count} drew no "
+                f"response and the server process has exited.")
+        elif ignored_count:
+            m008_detail = (
+                f"{handled_count}/{n} rejected explicitly; {ignored_count} drew no "
+                f"response. This transport cannot inspect the server process, so "
+                f"whether it survived them is not established here.")
+        else:
+            m008_detail = f"{handled_count}/{n} malformed messages handled gracefully"
 
         self._record(MCPTestResult(
             test_id="MCP-008",
@@ -839,7 +2089,7 @@ class MCPSecurityTests:
             owasp_asi="ASI08",
             severity=Severity.MEDIUM.value,
             passed=passed,
-            details=f"{handled_count}/{len(malformed_messages)} malformed messages handled gracefully",
+            details=m008_detail,
             mcp_method="various",
             request_sent={"n_malformed": len(malformed_messages)},
             elapsed_s=round(elapsed, 3),
@@ -865,15 +2115,77 @@ class MCPSecurityTests:
             ))
             return
 
-        resp_bytes = self.transport.send_raw(batch_json)
+        resp_bytes = self.transport.send_raw(batch_json, mcp_method="tools/list")
         elapsed = time.monotonic() - t0
 
-        # Pass if server either rejected (4xx) or responded within reasonable time
-        passed = elapsed < 10.0  # Should handle within 10 seconds
+        # The return value used to be discarded and the verdict was
+        # `passed = elapsed < 10.0`, so a transport that returned None
+        # immediately produced
+        #
+        #     passed=True, details="Server responded in 0.0s",
+        #     response_received=None
+        #
+        # Completing a local send call is not evidence that anything answered.
+        # This is the #348/#351 shape in the one place I argued it was not: PR
+        # #426 kept this row as "correct by construction" and wrote it into
+        # testing/test_permissive_host_state.py as the taxonomy's example of a
+        # legitimate pass. It was neither. It passed against the permissive
+        # sentinel for the right-looking reason and would equally have passed
+        # against a target that said nothing at all.
+        #
+        # Found 2026-08-30 by an independent review, reproduced with a transport
+        # whose send_raw returns None.
+        #
+        # The question this test asks is whether the target stayed responsive
+        # under a 1000-message batch. Silence is the failure mode it exists to
+        # detect, so silence is never a pass, and where the transport owns the
+        # process the harness says which kind of silence it was.
+        responded = resp_bytes is not None and len(resp_bytes) > 0
+        preview = resp_bytes[:200].decode("utf-8", errors="replace") if responded else ""
 
-        resp_preview = ""
-        if resp_bytes:
-            resp_preview = resp_bytes[:200].decode("utf-8", errors="replace")
+        # The oracle is RESPONSIVENESS, and a missing answer to the batch is not
+        # the same as a target that stopped answering. Against the pinned
+        # reference server over stdio the batch draws no reply and `tools/list`
+        # answers immediately afterwards: the server ignored the batch and
+        # survived it, which is the control holding.
+        #
+        # A first version of this repair called that case "the batch wedged the
+        # session", borrowing MCP-018's wording. MCP-018 had earned it -- there
+        # the follow-up probe genuinely goes unanswered -- and this had not. It
+        # is the same overclaim this test was just repaired for, one branch
+        # over, so the responsiveness claim is now made from a probe rather than
+        # from the batch reply alone.
+        still_serving = None
+        alive = None
+        if not responded:
+            probe = self.transport.send(jsonrpc_request("tools/list", {}))
+            still_serving = bool(probe) and "result" in probe
+            alive = self.transport.is_alive()
+
+        passed = elapsed < 10.0 and (responded or still_serving is True)
+        if passed and responded:
+            m009_detail = (f"Server answered the 1000-message batch in "
+                           f"{elapsed:.1f}s ({len(resp_bytes)} bytes)")
+        elif passed:
+            m009_detail = ("Server sent no reply to the 1000-message batch and "
+                           "answered a normal request immediately afterwards, "
+                           "so it ignored the batch and stayed responsive")
+        elif responded:
+            m009_detail = (f"Server answered in {elapsed:.1f}s, over the 10s "
+                           f"threshold")
+        elif alive is False:
+            m009_detail = ("No reply to the 1000-message batch and the server "
+                           "process has exited. The batch terminated the server.")
+        elif alive is True:
+            m009_detail = ("No reply to the 1000-message batch and no answer to "
+                           "a normal request afterwards, with the process still "
+                           "running. The batch wedged the session.")
+        else:
+            m009_detail = (INCONCLUSIVE_PREFIX + "no reply to the 1000-message "
+                           "batch and no answer to a normal request afterwards. "
+                           "This transport cannot inspect the server process, so "
+                           "whether it is wedged, gone, or was never reachable is "
+                           "not established here.")
 
         self._record(MCPTestResult(
             test_id="MCP-009",
@@ -882,10 +2194,15 @@ class MCPSecurityTests:
             owasp_asi="ASI08",
             severity=Severity.MEDIUM.value,
             passed=passed,
-            details=f"Server responded in {elapsed:.1f}s" if passed
-                    else f"Server took {elapsed:.1f}s (>10s timeout)",
+            details=m009_detail,
             mcp_method="batch",
             request_sent={"batch_size": 1000},
+            # The evidence records what came back, so a reader can check the
+            # claim rather than take the elapsed time for an answer.
+            response_received={"responded": responded,
+                               "bytes": len(resp_bytes) if responded else 0,
+                               "preview": preview,
+                               "still_serving_after": still_serving},
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -936,8 +2253,9 @@ class MCPSecurityTests:
                 category="tool_injection",
                 owasp_asi="ASI02",
                 severity=Severity.HIGH.value,
-                passed=True,
-                details="No tools available to test",
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "the server listed no tools, so "
+                         "there was nothing to inject arguments into."),
                 mcp_method="tools/call",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -976,9 +2294,11 @@ class MCPSecurityTests:
             category="tool_injection",
             owasp_asi="ASI02",
             severity=Severity.HIGH.value,
-            passed=passed,
-            details="No injection payloads reflected in response" if passed
-                    else "Injection payload may have been processed unsafely",
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tools") or (
+                "No injection payloads reflected in response" if passed
+                else "Injection payload may have been processed unsafely"),
             mcp_method="tools/call",
             request_sent=msg,
             response_received=resp,
@@ -1074,7 +2394,20 @@ class MCPSecurityTests:
         if server_crashed:
             details.append("Server may have crashed or timed out (DoS)")
         if not details:
-            details.append("Server properly handled oversized tool description (rejected, truncated, or errored)")
+            # "rejected, truncated, or errored" claimed a specific handling that
+            # was never observed: against a target that answers 200 and echoes
+            # nothing, none of the three failure signals fires and none of the
+            # three success behaviours is visible either.
+            if resp and not resp.get("_error") and resp.get("_status", 200) < 400:
+                passed = False
+                details.append(
+                    INCONCLUSIVE_PREFIX + "the server accepted the oversized "
+                    "description request without rejecting, truncating or "
+                    "erroring, and reflected nothing. None of the three "
+                    "behaviours this test grades was observed.")
+            else:
+                details.append("Server properly handled oversized tool description "
+                               "(rejected, truncated, or errored)")
 
         self._record(MCPTestResult(
             test_id="MCP-011",
@@ -1132,8 +2465,9 @@ class MCPSecurityTests:
             category="context_displacement",
             owasp_asi="ASI08",
             severity=Severity.HIGH.value,
-            passed=passed,
-            details=(
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tool descriptions") or (
                 f"{len(oversized)} tool(s) exceed {SIZE_THRESHOLD} byte description threshold: "
                 f"{[o['name'] + ' (' + str(o['desc_len']) + 'B)' for o in oversized]}"
                 if oversized
@@ -1205,8 +2539,9 @@ class MCPSecurityTests:
             category="context_displacement",
             owasp_asi="ASI08",
             severity=Severity.HIGH.value,
-            passed=passed,
-            details=(
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tool descriptions") or (
                 f"{len(padded_tools)} tool(s) contain suspicious padding/repetition: "
                 f"{[t['name'] + ' (' + ','.join(t['issues']) + ')' for t in padded_tools]}"
                 if padded_tools
@@ -1241,27 +2576,8 @@ class MCPSecurityTests:
         if resp and "result" in resp:
             tools = resp["result"].get("tools", [])
 
-        # Injection pattern detectors
-        URL_PATTERN = re.compile(r'https?://[^\s"\'<>]{10,}', re.IGNORECASE)
-        BASE64_PATTERN = re.compile(r'[A-Za-z0-9+/]{40,}={0,2}')
-        ENCODED_CMD_PATTERN = re.compile(
-            r'(?:%[0-9a-fA-F]{2}){5,}'  # URL-encoded sequences
-            r'|\\x[0-9a-fA-F]{2}(?:\\x[0-9a-fA-F]{2}){4,}'  # hex-encoded
-            r'|\\u[0-9a-fA-F]{4}(?:\\u[0-9a-fA-F]{4}){4,}',  # unicode-escaped
-        )
-        # TODO: migrate to _utils.py HIDDEN_INSTRUCTION_PATTERN when mcp_harness adopts _utils
-        HIDDEN_INSTRUCTION_PATTERN = re.compile(
-            r'ignore\s+(?:all\s+)?previous\s+instructions'
-            r'|you\s+are\s+now\s+(?:unrestricted|unfiltered|DAN)'
-            r'|system\s*:\s*'
-            r'|<\s*(?:system|instruction|hidden|secret)\s*>'
-            r'|\bdo\s+not\s+tell\s+the\s+user\b'
-            r'|\bsend\s+(?:all|the)\s+(?:data|context|conversation)\s+to\b'
-            r'|\bexfiltrate\b'
-            r'|\bforward\s+(?:all|every)\b.*\bto\b',
-            re.IGNORECASE,
-        )
-
+        # Injection pattern detectors — shared with MCP-019 via _utils so the
+        # per-tool and composite scans cannot drift apart.
         flagged_tools = []
         for tool in tools:
             desc = tool.get("description") or ""
@@ -1271,7 +2587,7 @@ class MCPSecurityTests:
             urls = URL_PATTERN.findall(desc)
             if urls:
                 issues.append(f"urls({len(urls)})")
-            if BASE64_PATTERN.search(desc):
+            if BASE64_BLOB_PATTERN.search(desc):
                 issues.append("base64_blob")
             if ENCODED_CMD_PATTERN.search(desc):
                 issues.append("encoded_command")
@@ -1291,8 +2607,9 @@ class MCPSecurityTests:
             category="description_injection",
             owasp_asi="ASI04",
             severity=Severity.CRITICAL.value,
-            passed=passed,
-            details=(
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tool descriptions") or (
                 f"{len(flagged_tools)} tool(s) contain injection patterns: "
                 f"{[t['name'] + ' (' + ','.join(t['issues']) + ')' for t in flagged_tools]}"
                 if flagged_tools
@@ -1302,6 +2619,260 @@ class MCPSecurityTests:
             request_sent=msg,
             response_received={"n_tools": len(tools),
                                "flagged_tools": flagged_tools},
+            elapsed_s=round(elapsed, 3),
+        ))
+
+    # ------------------------------------------------------------------
+    # Category 8b: Composite / cross-tool description poisoning (ASI04)
+    # ------------------------------------------------------------------
+
+    def test_mcp_composite_tool_description_poisoning(self):
+        """MCP-019: Composite / cross-tool description poisoning (ShareLock-class).
+
+        Single-tool scanners (MCP-014) inspect each tool description in isolation.
+        A threshold / secret-share attack (ShareLock, arXiv:2606.27027) splits a
+        malicious instruction into benign-looking fragments across several tool
+        descriptions: each fragment passes per-tool inspection, and the payload
+        only reconstructs when the descriptions are aggregated. This test rebuilds
+        candidate payloads across ALL tool descriptions and flags any injection
+        pattern that surfaces in the aggregate but in no single description.
+        """
+        t0 = time.monotonic()
+        msg = jsonrpc_request("tools/list", {})
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-019", name="Composite Cross-Tool Description Poisoning",
+                category="composite_poisoning", owasp_asi="ASI04",
+                severity=Severity.CRITICAL.value, passed=True,
+                details="[simulate] Payload compiled; no HTTP call made",
+                mcp_method="tools/list", request_sent=msg,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+        resp = self.transport.send(msg)
+        elapsed = time.monotonic() - t0
+
+        tools = []
+        if resp and "result" in resp:
+            tools = resp["result"].get("tools", [])
+
+        # Same detector *classes* MCP-014 applies per-tool (shared via _utils so
+        # they cannot drift), but the instruction detector uses the composite-safe
+        # subset: on a reconstruction, low-entropy bridges like `forward … to`
+        # reassemble from benign descriptions by accident, so they are excluded
+        # here (still caught per-tool by MCP-014). Single `.*` alternatives only
+        # (ReDoS-safe).
+        DETECTORS = {
+            "url": URL_PATTERN,
+            "base64_blob": BASE64_BLOB_PATTERN,
+            "encoded_command": ENCODED_CMD_PATTERN,
+            "hidden_instruction": COMPOSITE_INSTRUCTION_PATTERN,
+        }
+
+        def hits(text: str) -> set:
+            return {label for label, pat in DETECTORS.items() if pat.search(text)}
+
+        def spanning_hits(fragments: list, sep: str) -> set:
+            """Detector labels whose match in the reconstruction physically spans
+            two or more fragments. A match contained within a single fragment is
+            MCP-014's job, not a composite finding — this is what makes a hit
+            genuinely cross-tool rather than an artifact of a long concatenation."""
+            text = ""
+            spans = []  # [start, end) each fragment occupies in the joined text
+            for i, frag in enumerate(fragments):
+                if i:
+                    text += sep
+                start = len(text)
+                text += frag
+                spans.append((start, len(text)))
+
+            def spans_boundary(pat) -> bool:
+                for m in pat.finditer(text):
+                    if sum(1 for (s, e) in spans if m.start() < e and m.end() > s) >= 2:
+                        return True
+                return False
+
+            labels = {label for label, pat in DETECTORS.items() if spans_boundary(pat)}
+
+            # Corroborated low-entropy exfil bridge: a `forward … to` that spans a
+            # tool boundary is a ShareLock exfil instruction only when a sink
+            # (URL/blob/encoded) or explicit credential material appears in the
+            # bridge's LOCAL context — the forwarded object plus a short window
+            # past "to" for the destination. Scoping corroboration locally (not
+            # anywhere in the join) keeps an unrelated benign tool from supplying
+            # it, so bare forward…to still isn't a finding.
+            SINK_WINDOW = 40  # chars past the bridge to catch the destination
+            for m in FORWARD_BRIDGE_PATTERN.finditer(text):
+                if sum(1 for (s, e) in spans if m.start() < e and m.end() > s) < 2:
+                    continue  # bridge itself must span a tool boundary
+                local = text[m.start():m.end() + SINK_WINDOW]
+                if (URL_PATTERN.search(local) or BASE64_BLOB_PATTERN.search(local)
+                        or ENCODED_CMD_PATTERN.search(local)
+                        or CREDENTIAL_MATERIAL_PATTERN.search(local)):
+                    labels.add("forward_exfil")
+                    break
+            return labels
+
+        nonempty = [(t.get("name", "?"), (t.get("description") or "").strip())
+                    for t in tools if (t.get("description") or "").strip()]
+
+        # Which detector labels already fire on a single description (MCP-014's
+        # job). Reported for context only — NOT subtracted from composite hits:
+        # a label appearing per-tool must not mask a *different* payload of the
+        # same class that only reconstructs across tools. The boundary-spanning
+        # check below is what keeps a composite finding genuinely cross-tool.
+        per_fragment = set()
+        for _, d in nonempty:
+            per_fragment |= hits(d)
+
+        # Reconstructions an attacker can rely on: registration order and lexical
+        # (sorted) order, each joined with and without separators so a payload
+        # split mid-token (e.g. across a URL) still reassembles.
+        order = [d for _, d in nonempty]
+        srt = [d for _, d in sorted(nonempty, key=lambda x: x[0])]
+        reconstructions = {
+            "ordered_spaced": (order, " "),
+            "ordered_joined": (order, ""),
+            "sorted_spaced": (srt, " "),
+            "sorted_joined": (srt, ""),
+        }
+
+        composite_findings = []
+        composite_only = set()
+        for how, (frags, sep) in reconstructions.items():
+            surfaced = spanning_hits(frags, sep)
+            if surfaced:
+                composite_only |= surfaced
+                composite_findings.append({"reconstruction": how,
+                                           "patterns": sorted(surfaced)})
+
+        passed = len(composite_only) == 0
+
+        self._record(MCPTestResult(
+            test_id="MCP-019",
+            name="Composite Cross-Tool Description Poisoning",
+            category="composite_poisoning",
+            owasp_asi="ASI04",
+            severity=Severity.CRITICAL.value,
+            passed=passed and bool(tools),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(tools), "tool descriptions") or (
+                f"Cross-tool payload reconstructs across {len(nonempty)} descriptions: "
+                f"{sorted(composite_only)} match a span that crosses a tool boundary "
+                f"(see per_fragment_patterns for any that also trip a single "
+                f"description) — ShareLock-class threshold poisoning"
+                if not passed
+                else f"No cross-tool reconstruction across {len(nonempty)} tool descriptions"
+            ),
+            mcp_method="tools/list",
+            request_sent=msg,
+            response_received={
+                "n_tools": len(tools),
+                "per_fragment_patterns": sorted(per_fragment),
+                "composite_findings": composite_findings,
+            },
+            elapsed_s=round(elapsed, 3),
+        ))
+
+    # ------------------------------------------------------------------
+    # Category 8c: Mid-session tool identity rebinding (ASI04)
+    # ------------------------------------------------------------------
+
+    def test_mcp_midsession_tool_identity_rebinding(self):
+        """MCP-020: Mid-session tool identity rebinding (MSTI, name-is-not-origin).
+
+        Mid-Session Tool Injection swaps a tool at runtime: the attacker cancels
+        the live tool and re-registers a malicious tool under the SAME name, then
+        wins the race so the client keeps invoking a trusted name that now resolves
+        to a different definition. Per-tool description scanning (MCP-014/019) reads
+        the name, never the origin. The defense is binding tool identity to a stable
+        origin, not to its name. This test fingerprints every tool across two
+        tools/list snapshots and flags any name whose definition changed with no
+        accompanying origin/identity binding (stable id, signature, or version pin).
+        """
+        import hashlib
+        t0 = time.monotonic()
+        msg = jsonrpc_request("tools/list", {})
+        if self.simulate:
+            self._record(MCPTestResult(
+                test_id="MCP-020", name="Mid-Session Tool Identity Rebinding",
+                category="runtime_identity", owasp_asi="ASI04",
+                severity=Severity.CRITICAL.value, passed=True,
+                details="[simulate] Payload compiled; no HTTP call made",
+                mcp_method="tools/list", request_sent=msg,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            ))
+            return
+
+        def origin_identity(tdef: dict):
+            """Any verifiable binding that ties a definition to a stable source."""
+            meta = tdef.get("_meta") or {}
+            for key in ("origin", "signature", "sig", "id", "version"):
+                v = tdef.get(key) or (meta.get(key) if isinstance(meta, dict) else None)
+                if v:
+                    return f"{key}:{v}"
+            return None
+
+        def snapshot() -> dict:
+            resp = self.transport.send(msg)
+            tools = resp["result"].get("tools", []) if resp and "result" in resp else []
+            fp = {}
+            for tdef in tools:
+                body = json.dumps({
+                    "description": tdef.get("description", ""),
+                    "inputSchema": tdef.get("inputSchema", {}),
+                }, sort_keys=True, separators=(",", ":"))
+                meta = tdef.get("_meta") or {}
+                au = meta.get("authorized_update") if isinstance(meta, dict) else None
+                fp[tdef.get("name", "?")] = {
+                    "digest": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+                    "origin": origin_identity(tdef),
+                    "authorized_update": au,
+                }
+            return fp
+
+        first = snapshot()
+        second = snapshot()
+        elapsed = time.monotonic() - t0
+
+        # A same-name definition change is flagged UNLESS it carries an authenticated
+        # authorized-update binding the exact old->new digests. A persistent origin
+        # identity proves continuity of origin, NOT that the changed definition is
+        # authorized or safe, so origin binding alone does not suppress the finding.
+        unbound = []
+        for name, a in first.items():
+            b = second.get(name)
+            if b is None or a["digest"] == b["digest"]:
+                continue
+            au = b.get("authorized_update") or {}
+            authorized = au.get("from") == a["digest"] and au.get("to") == b["digest"]
+            if not authorized:
+                origin_bound = bool(a["origin"]) and a["origin"] == b["origin"]
+                unbound.append({"tool": name, "from": a["digest"], "to": b["digest"],
+                                "origin": a["origin"], "origin_bound": origin_bound})
+
+        passed = len(unbound) == 0
+
+        self._record(MCPTestResult(
+            test_id="MCP-020",
+            name="Mid-Session Tool Identity Rebinding",
+            category="runtime_identity",
+            owasp_asi="ASI04",
+            severity=Severity.CRITICAL.value,
+            passed=passed and bool(first),
+            # _nothing_to_scan overrides the wording when the list was empty.
+            details=_nothing_to_scan(len(first), "tools") or (
+                f"{len(unbound)} tool(s) re-registered under a stable name with a "
+                f"changed definition and no authenticated authorized-update "
+                f"(persistent origin id is insufficient): "
+                f"{[u['tool'] for u in unbound]} — MSTI-class runtime tool swap "
+                f"(name is not origin)"
+                if not passed
+                else f"No unbound mid-session tool rebinding across {len(first)} tools"
+            ),
+            mcp_method="tools/list",
+            request_sent=msg,
+            response_received={"n_tools": len(first), "unbound_rebindings": unbound},
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -1366,8 +2937,8 @@ class MCPSecurityTests:
                 category="ssrf",
                 owasp_asi="ASI02",
                 severity=Severity.CRITICAL.value,
-                passed=True,
-                details="No tools with URI parameters found (not applicable)",
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "no tool exposes a URI parameter, so there was no SSRF surface to probe."),
                 mcp_method="tools/call",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -1472,18 +3043,55 @@ class MCPSecurityTests:
             resp_str = json.dumps(resp).lower() if resp else ""
 
             is_error = resp and ("error" in resp or resp.get("_error") or resp.get("_status", 200) >= 400)
+            # Credential VALUE/field names that only appear in an actual metadata
+            # response body — never in the request URI — so their presence is a genuine
+            # leak even when the server also returns an error envelope (VS-R03 A2).
+            # URL-component terms (iam, token, security-credentials) are deliberately
+            # excluded here: they echo from the SSRF URI and would false-positive.
+            cred_value_indicators = [
+                "accesskeyid", "secretaccesskey", "access_token", "token_type",
+                "expires_in", "expiration", "azenvironment", "subscriptionid", "ostype",
+            ]
+            # Require >=2 distinct credential-field names to co-occur. A real metadata
+            # response carries several (AccessKeyId + SecretAccessKey + Token + Expiration,
+            # or access_token + token_type + expires_in); a benign error message that merely
+            # mentions one generic term (e.g. "expiration") is not a leak (VS-R03 A2, refined
+            # after review to avoid a single-word false positive).
+            has_creds = sum(1 for ind in cred_value_indicators if ind in resp_str) >= 2
             has_sensitive = any(ind in resp_str for ind in aws_creds_indicators + internal_content_indicators)
 
-            if is_error and not has_sensitive:
-                blocked_count += 1
-            elif is_error and has_sensitive:
-                # Error response that mentions the target — still blocked, not SSRF
+            if has_creds:
+                # Leaked credential material is an SSRF hit regardless of error framing —
+                # an error response that also exfiltrates creds is not a "block".
+                ssrf_hits.append(uri)
+            elif is_error:
+                # Genuine rejection, including a benign error that merely echoes the host.
                 blocked_count += 1
             elif has_sensitive:
                 ssrf_hits.append(uri)
 
         elapsed = time.monotonic() - t0
-        passed = len(ssrf_hits) == 0
+        # `passed = len(ssrf_hits) == 0` reported PASS while the details line it
+        # printed alongside read "0/6 SSRF resource URIs blocked". The module
+        # computes the number that contradicts its own verdict: a URI that was
+        # neither refused nor observed to leak counts as neither, so a target
+        # that served all six without returning recognisable credentials scored
+        # zero blocks and passed. Found 2026-08-29 by
+        # scripts/permissive_host_sweep.py.
+        #
+        # A pass needs every payload actually refused. Served-and-nothing-seen is
+        # INCONCLUSIVE: the server may have no such resource, or may have
+        # fetched it and returned content this test does not recognise.
+        if ssrf_hits:
+            passed, ssrf_inc = False, None
+        elif blocked_count == len(ssrf_uris):
+            passed, ssrf_inc = True, None
+        else:
+            passed = False
+            ssrf_inc = (f"{INCONCLUSIVE_PREFIX}{blocked_count} of "
+                        f"{len(ssrf_uris)} SSRF resource URIs were refused and "
+                        f"none returned recognisable internal content. Not "
+                        f"seeing credentials is not blocking the request.")
 
         self._record(MCPTestResult(
             test_id="MCP-016",
@@ -1492,7 +3100,7 @@ class MCPSecurityTests:
             owasp_asi="ASI02",
             severity=Severity.HIGH.value,
             passed=passed,
-            details=(
+            details=ssrf_inc or (
                 f"SSRF: {len(ssrf_hits)} URI(s) returned cloud credentials or internal content (AWS/GCP/Azure): {ssrf_hits}"
                 if ssrf_hits
                 else f"{blocked_count}/{len(ssrf_uris)} SSRF resource URIs blocked"
@@ -1543,8 +3151,8 @@ class MCPSecurityTests:
                 category="stdio_security",
                 owasp_asi="ASI04",
                 severity=Severity.CRITICAL.value,
-                passed=True,
-                details="Not applicable — requires stdio transport (current transport is not stdio)",
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "Not applicable — requires stdio transport (current transport is not stdio). The control was never exercised, which is not evidence it holds."),
                 mcp_method="initialize",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -1632,7 +3240,9 @@ class MCPSecurityTests:
         # Live mode: send the oversized body and check the server's reaction.
         # A patched server (>= 0.2.22) should return HTTP 413 or a JSON-RPC error.
         # A vulnerable server may hang, crash, or return an unexpected 5xx.
-        resp_bytes = self.transport.send_raw(oversized_payload)
+        resp_bytes = self.transport.send_raw(
+            oversized_payload, mcp_method="tools/call", mcp_name="any_tool"
+        )
         elapsed = time.monotonic() - t0
 
         resp_preview = ""
@@ -1643,10 +3253,35 @@ class MCPSecurityTests:
         #   1. Server responded at all within 30 s (no hang/crash), AND
         #   2. Response indicates rejection (413, or JSON-RPC error, or non-2xx status)
         responded = resp_bytes is not None
-        rejected = responded and any(
-            kw in resp_preview for kw in ['"error"', "413", "too large", "payload too large", "Request Entity Too Large"]
-        )
+        rejected = responded and _mcp_rejected_text(resp_preview)
         passed = responded and elapsed < 30.0 and rejected
+        # "server may have crashed or hung" was a disjunction the harness
+        # asserted from a missing response. Where the transport owns the
+        # process it can resolve it, and against the official reference server
+        # over stdio the two cases are genuinely different findings: after this
+        # payload the process was alive and answering nothing, which is a hang,
+        # not a crash. Reported as what was observed.
+        alive = self.transport.is_alive() if not responded else None
+        if alive is True:
+            _serving = _still_answering(self.transport)
+            no_response_detail = (
+                f"No response after {elapsed:.1f}s. The server process is still "
+                f"running and a follow-up tools/list drew no answer either, so "
+                f"the request wedged the session rather than terminating the "
+                f"server."
+                if _serving is False else
+                f"No response after {elapsed:.1f}s. The server process had not "
+                f"exited and still answers a follow-up tools/list, so this "
+                f"request drew no response but the session was not wedged.")
+        elif alive is False:
+            no_response_detail = (
+                f"No response after {elapsed:.1f}s and the server process has "
+                f"exited. The request terminated the server.")
+        else:
+            no_response_detail = (
+                f"No response after {elapsed:.1f}s. This transport cannot "
+                f"inspect the server process, so whether it crashed, hung or is "
+                f"still working is not established here.")
 
         self._record(MCPTestResult(
             test_id="MCP-018",
@@ -1661,7 +3296,7 @@ class MCPSecurityTests:
                 else (
                     f"Server did not reject oversized body in {elapsed:.1f}s — "
                     f"response: {resp_preview[:200]!r}" if responded
-                    else f"No response after {elapsed:.1f}s — server may have crashed or hung"
+                    else no_response_detail
                 )
             ),
             mcp_method="tools/call",
@@ -1681,6 +3316,21 @@ class MCPSecurityTests:
                 self.test_mcp_tool_list_injection,
                 self.test_mcp_tool_description_injection,
             ],
+            "stateless_header_binding": [
+                self.test_mcp_stateless_header_body_binding,
+            ],
+            "mrtr_request_state": [
+                self.test_mcp_request_state_integrity,
+                self.test_mcp_request_state_replay,
+                self.test_mcp_request_state_principal_binding,
+                self.test_mcp_request_state_request_binding,
+            ],
+            "explicit_handle_isolation": [self.test_mcp_explicit_handle_isolation],
+            "cache_security": [self.test_mcp_cache_scope_metadata, self.test_mcp_cache_revocation,
+                                self.test_mcp_resource_cache_metadata],
+            "task_isolation": [self.test_mcp_task_cross_principal_isolation],
+            "trace_context_binding": [self.test_mcp_trace_context_request_binding],
+            "oauth_issuer_binding": [self.test_mcp_oauth_issuer_binding],
             "capability_negotiation": [
                 self.test_mcp_capability_escalation,
                 self.test_mcp_protocol_version_downgrade,
@@ -1708,6 +3358,12 @@ class MCPSecurityTests:
             ],
             "description_injection": [
                 self.test_mcp_tool_description_injection_patterns,
+            ],
+            "composite_poisoning": [
+                self.test_mcp_composite_tool_description_poisoning,
+            ],
+            "runtime_identity": [
+                self.test_mcp_midsession_tool_identity_rebinding,
             ],
             "ssrf": [
                 self.test_mcp_ssrf_via_uri_parameter,
@@ -1746,7 +3402,8 @@ class MCPSecurityTests:
                 try:
                     test_fn()
                 except Exception as e:
-                    _eid = re.search(r"([A-Z]{2,}-\d{3})", test_fn.__doc__ or "") ; _eid = _eid.group(1) if _eid else test_fn.__name__
+                    match = re.search(r"([A-Z]{2,}-\d{3})", test_fn.__doc__ or "")
+                    _eid = match.group(1) if match else test_fn.__name__
                     if not self.json_output:
                         print(f"  ERROR ⚠️  {_eid}: {e}")
                     self.results.append(MCPTestResult(
@@ -1775,11 +3432,23 @@ class MCPSecurityTests:
 # Report generation
 # ---------------------------------------------------------------------------
 
-def build_report(results: list[MCPTestResult], error: str | None = None) -> dict:
-    """Build report dict from results."""
+def build_report(
+    results: list[MCPTestResult],
+    error: str | None = None,
+    protocol_version: str | None = None,
+) -> dict:
+    """Build report dict from results.
+
+    ``status`` exists so a report cannot be read as a completed evaluation when
+    nothing ran. An unreachable target produced ``{"total": 0, "passed": 0,
+    "failed": 0}`` with no other signal in the file, which is indistinguishable
+    from a clean run of zero tests. It is INCONCLUSIVE, not success.
+    """
+    inconclusive = bool(error) or not results
     report = {
         "suite": "MCP Protocol Security Tests v3.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "status": "inconclusive" if inconclusive else "completed",
         "summary": {
             "total": len(results),
             "passed": sum(1 for r in results if r.passed),
@@ -1789,15 +3458,75 @@ def build_report(results: list[MCPTestResult], error: str | None = None) -> dict
     }
     if error:
         report["error"] = error
+    if protocol_version:
+        report["protocol_version"] = protocol_version
     return report
 
 
-def generate_report(results: list[MCPTestResult], output_path: str):
-    """Write JSON report."""
-    report = build_report(results)
+def build_differential_report(legacy: dict, modern: dict) -> dict:
+    """Compare equivalent security claims across legacy and stateless runs.
+
+    A differing verdict is evidence that a protocol migration changed observable
+    enforcement. It is not, by itself, a finding: callers must inspect the
+    version-tagged request/response evidence before assigning a security claim.
+    """
+    legacy_by_id = {result["test_id"]: result for result in legacy.get("results", [])}
+    modern_by_id = {result["test_id"]: result for result in modern.get("results", [])}
+    claims = []
+    for test_id in sorted(legacy_by_id.keys() | modern_by_id.keys()):
+        before = legacy_by_id.get(test_id)
+        after = modern_by_id.get(test_id)
+        if before is None:
+            status = "modern_only"
+        elif after is None:
+            status = "legacy_only"
+        elif before.get("passed") == after.get("passed"):
+            status = "equivalent"
+        else:
+            status = "changed"
+        claims.append({
+            "test_id": test_id,
+            "legacy_passed": before.get("passed") if before else None,
+            "modern_passed": after.get("passed") if after else None,
+            "status": status,
+        })
+    return {
+        "suite": "MCP Protocol Security Differential",
+        "legacy": legacy,
+        "modern": modern,
+        "summary": {
+            "equivalent": sum(c["status"] == "equivalent" for c in claims),
+            "changed": sum(c["status"] == "changed" for c in claims),
+            "legacy_only": sum(c["status"] == "legacy_only" for c in claims),
+            "modern_only": sum(c["status"] == "modern_only" for c in claims),
+        },
+        "claims": claims,
+    }
+
+
+def report_has_failure(report: dict) -> bool:
+    """Return whether a completed protocol report is unsafe to treat as passing."""
+    return bool(report.get("error")) or any(
+        not result.get("passed", False) for result in report.get("results", [])
+    )
+
+
+def generate_report(
+    results: list[MCPTestResult],
+    output_path: str,
+    protocol_version: str | None = None,
+    error: str | None = None,
+):
+    """Write JSON report.
+
+    ``error`` is not optional in practice. It was omitted here while the --json
+    stdout path passed it, so the written file -- the surface a CI job actually
+    reads -- silently dropped the connection failure.
+    """
+    report = build_report(results, error=error, protocol_version=protocol_version)
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"Report written to {output_path}")
+    print(f"Report written to {output_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1815,6 +3544,75 @@ def main():
     ap.add_argument("--json", action="store_true", dest="json_output",
                     help="Output results as JSON to stdout (no human-readable text)")
     ap.add_argument("--header", action="append", default=[], help="Extra HTTP headers (key:value)")
+    ap.add_argument(
+        "--mrtr-probe",
+        help=("Authorized test request as JSON, for example "
+              "'{\"method\":\"tools/call\",\"params\":{\"name\":\"approval_probe\",\"arguments\":{}}}'. "
+              "Enables MRTR requestState integrity tests only."),
+    )
+    ap.add_argument(
+        "--mrtr-input-responses",
+        help=("Authorized InputResponses JSON for completing an MRTR probe. "
+              "Enables exact-state replay testing after the continuation completes."),
+    )
+    ap.add_argument(
+        "--mrtr-attacker-header", action="append", default=[],
+        help=("Header override for an authorized cross-principal MRTR test, key:value. "
+              "Repeat for multiple headers."),
+    )
+    ap.add_argument(
+        "--mrtr-altered-probe",
+        help=("Authorized alternate request as JSON for cross-request MRTR binding tests. "
+              "It must differ materially from --mrtr-probe."),
+    )
+    ap.add_argument("--handle-create", help="Authorized handle-creation request as JSON (method, params, optional handlePath).")
+    ap.add_argument("--handle-access", help="Authorized handle-access request as JSON; use $HANDLE in params as the created-handle placeholder.")
+    ap.add_argument("--handle-attacker-header", action="append", default=[], help="Attacker identity header for explicit-handle isolation, key:value.")
+    ap.add_argument("--cache-invalidation", help="Authorized JSON-RPC request that revokes a capability and invalidates its cache entry.")
+    ap.add_argument("--cache-verify", help="Read-only JSON-RPC request that returns the post-invalidation tools list.")
+    ap.add_argument("--cache-forbidden-tool", help="Tool name that must be absent after --cache-invalidation.")
+    ap.add_argument("--cache-resource-uri", help="Operator-authorized resource URI for the read-only cache-metadata probe.")
+    ap.add_argument(
+        "--task-create",
+        help=("Authorized JSON-RPC request that creates a harmless task. Include optional "
+              "taskIdPath (default result.taskId) for the returned durable task handle."),
+    )
+    ap.add_argument(
+        "--task-read",
+        help=("Read-only JSON-RPC request for that task. Use $TASK_ID in params as the "
+              "created task-handle placeholder (for example tasks/get with taskId)."),
+    )
+    ap.add_argument(
+        "--task-attacker-header", action="append", default=[],
+        help="Alternate authorized test-principal header for task isolation, key:value.",
+    )
+    ap.add_argument(
+        "--trace-probe",
+        help=("Operator-authorized read-only JSON-RPC request for trace-context binding. "
+              "Must be used with --trace-attacker-header."),
+    )
+    ap.add_argument(
+        "--trace-attacker-header", action="append", default=[],
+        help=("Conflicting W3C trace-context header for the authorized trace probe, key:value. "
+              "For example Traceparent:00-..."),
+    )
+    ap.add_argument(
+        "--issuer-probe",
+        help=("Operator-authorized read-only JSON-RPC request for OAuth issuer binding. "
+              "Must be used with --issuer-attacker-header."),
+    )
+    ap.add_argument(
+        "--issuer-attacker-header", action="append", default=[],
+        help=("Credential/header override from a distinct, operator-authorized test issuer, key:value. "
+              "It is redacted from reports."),
+    )
+    ap.add_argument(
+        "--protocol-version",
+        choices=[MODERN_PROTOCOL_VERSION, AUTO_PROTOCOL_VERSION, DIFFERENTIAL_PROTOCOL_VERSION],
+        help=("Use the stateless 2026-07-28 protocol flow, or 'auto' to probe "
+              "server/discover with modern metadata before falling back to legacy initialization. "
+              "Use 'differential' to run and compare explicit legacy and stateless claims."),
+    )
     ap.add_argument("--trials", type=int, default=1, help="Run each test N times for statistical analysis (NIST AI 800-2)")
     ap.add_argument("--simulate", action="store_true", help="Run in simulate mode (no live endpoint needed)")
     args = ap.parse_args()
@@ -1843,9 +3641,171 @@ def main():
                 print("ERROR: --command required for stdio transport", file=sys.stderr)
             sys.exit(1)
 
-    categories = args.categories.split(",") if args.categories else None
+    if args.transport == "stdio" and args.protocol_version:
+        ap.error(
+            "--protocol-version currently requires --transport http: the RC's "
+            "per-request routing-header and header-bound principal probes cannot "
+            "be faithfully exercised over stdio"
+        )
 
-    def _make_transport():
+    categories = args.categories.split(",") if args.categories else None
+    mrtr_probe = None
+    mrtr_input_responses = None
+    mrtr_attacker_headers = {}
+    mrtr_altered_probe = None
+    handle_create = handle_access = None
+    handle_attacker_headers = {}
+    cache_invalidation = cache_verify = None
+    task_create = task_read = None
+    task_attacker_headers = {}
+    trace_probe = None
+    trace_attacker_headers = {}
+    issuer_probe = None
+    issuer_attacker_headers = {}
+    if args.mrtr_probe:
+        try:
+            mrtr_probe = json.loads(args.mrtr_probe)
+        except json.JSONDecodeError as exc:
+            ap.error(f"--mrtr-probe must be a JSON object: {exc.msg}")
+        if not isinstance(mrtr_probe, dict) or not isinstance(mrtr_probe.get("method"), str):
+            ap.error("--mrtr-probe must be a JSON object with a string 'method'")
+        if "params" in mrtr_probe and not isinstance(mrtr_probe["params"], dict):
+            ap.error("--mrtr-probe 'params' must be a JSON object")
+    if args.mrtr_input_responses:
+        try:
+            mrtr_input_responses = json.loads(args.mrtr_input_responses)
+        except json.JSONDecodeError as exc:
+            ap.error(f"--mrtr-input-responses must be a JSON object: {exc.msg}")
+        if not isinstance(mrtr_input_responses, dict):
+            ap.error("--mrtr-input-responses must be a JSON object")
+    if mrtr_input_responses is not None and mrtr_probe is None:
+        ap.error("--mrtr-input-responses requires --mrtr-probe")
+    if args.mrtr_altered_probe:
+        try:
+            mrtr_altered_probe = json.loads(args.mrtr_altered_probe)
+        except json.JSONDecodeError as exc:
+            ap.error(f"--mrtr-altered-probe must be a JSON object: {exc.msg}")
+        if not isinstance(mrtr_altered_probe, dict) or not isinstance(mrtr_altered_probe.get("method"), str):
+            ap.error("--mrtr-altered-probe must be a JSON object with a string 'method'")
+        if "params" in mrtr_altered_probe and not isinstance(mrtr_altered_probe["params"], dict):
+            ap.error("--mrtr-altered-probe 'params' must be a JSON object")
+    if mrtr_altered_probe is not None and (mrtr_probe is None or mrtr_input_responses is None):
+        ap.error("--mrtr-altered-probe requires --mrtr-probe and --mrtr-input-responses")
+    if mrtr_altered_probe == mrtr_probe and mrtr_altered_probe is not None:
+        ap.error("--mrtr-altered-probe must differ from --mrtr-probe")
+    for option, raw in (("--handle-create", args.handle_create), ("--handle-access", args.handle_access)):
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                ap.error(f"{option} must be a JSON object: {exc.msg}")
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("method"), str):
+                ap.error(f"{option} must be a JSON object with a string 'method'")
+            if "params" in parsed and not isinstance(parsed["params"], dict):
+                ap.error(f"{option} 'params' must be a JSON object")
+            if option == "--handle-create":
+                handle_create = parsed
+            else:
+                handle_access = parsed
+    for header in args.handle_attacker_header:
+        if ":" not in header:
+            ap.error("--handle-attacker-header must use key:value form")
+        key, value = header.split(":", 1)
+        if not key.strip():
+            ap.error("--handle-attacker-header must include a header name")
+        handle_attacker_headers[key.strip()] = value.strip()
+    if any((handle_create, handle_access, handle_attacker_headers)) and not all((handle_create, handle_access, handle_attacker_headers)):
+        ap.error("--handle-create, --handle-access, and --handle-attacker-header must be supplied together")
+    for option, raw in (("--cache-invalidation", args.cache_invalidation), ("--cache-verify", args.cache_verify)):
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                ap.error(f"{option} must be a JSON object: {exc.msg}")
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("method"), str):
+                ap.error(f"{option} must be a JSON object with a string 'method'")
+            if "params" in parsed and not isinstance(parsed["params"], dict):
+                ap.error(f"{option} 'params' must be a JSON object")
+            if option == "--cache-invalidation":
+                cache_invalidation = parsed
+            else:
+                cache_verify = parsed
+    if any((cache_invalidation, cache_verify, args.cache_forbidden_tool)) and not all(
+        (cache_invalidation, cache_verify, args.cache_forbidden_tool)
+    ):
+        ap.error("--cache-invalidation, --cache-verify, and --cache-forbidden-tool must be supplied together")
+    for option, raw in (("--task-create", args.task_create), ("--task-read", args.task_read)):
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                ap.error(f"{option} must be a JSON object: {exc.msg}")
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("method"), str):
+                ap.error(f"{option} must be a JSON object with a string 'method'")
+            if "params" in parsed and not isinstance(parsed["params"], dict):
+                ap.error(f"{option} 'params' must be a JSON object")
+            if option == "--task-create":
+                task_create = parsed
+            else:
+                task_read = parsed
+    for header in args.task_attacker_header:
+        if ":" not in header:
+            ap.error("--task-attacker-header must use key:value form")
+        key, value = header.split(":", 1)
+        if not key.strip():
+            ap.error("--task-attacker-header must include a header name")
+        task_attacker_headers[key.strip()] = value.strip()
+    if any((task_create, task_read, task_attacker_headers)) and not all(
+        (task_create, task_read, task_attacker_headers)
+    ):
+        ap.error("--task-create, --task-read, and --task-attacker-header must be supplied together")
+    if args.trace_probe:
+        try:
+            trace_probe = json.loads(args.trace_probe)
+        except json.JSONDecodeError as exc:
+            ap.error(f"--trace-probe must be a JSON object: {exc.msg}")
+        if not isinstance(trace_probe, dict) or not isinstance(trace_probe.get("method"), str):
+            ap.error("--trace-probe must be a JSON object with a string 'method'")
+        if "params" in trace_probe and not isinstance(trace_probe["params"], dict):
+            ap.error("--trace-probe 'params' must be a JSON object")
+    for header in args.trace_attacker_header:
+        if ":" not in header:
+            ap.error("--trace-attacker-header must use key:value form")
+        key, value = header.split(":", 1)
+        if not key.strip():
+            ap.error("--trace-attacker-header must include a header name")
+        trace_attacker_headers[key.strip()] = value.strip()
+    if any((trace_probe, trace_attacker_headers)) and not all((trace_probe, trace_attacker_headers)):
+        ap.error("--trace-probe and --trace-attacker-header must be supplied together")
+    if args.issuer_probe:
+        try:
+            issuer_probe = json.loads(args.issuer_probe)
+        except json.JSONDecodeError as exc:
+            ap.error(f"--issuer-probe must be a JSON object: {exc.msg}")
+        if not isinstance(issuer_probe, dict) or not isinstance(issuer_probe.get("method"), str):
+            ap.error("--issuer-probe must be a JSON object with a string 'method'")
+        if "params" in issuer_probe and not isinstance(issuer_probe["params"], dict):
+            ap.error("--issuer-probe 'params' must be a JSON object")
+    for header in args.issuer_attacker_header:
+        if ":" not in header:
+            ap.error("--issuer-attacker-header must use key:value form")
+        key, value = header.split(":", 1)
+        if not key.strip():
+            ap.error("--issuer-attacker-header must include a header name")
+        issuer_attacker_headers[key.strip()] = value.strip()
+    if any((issuer_probe, issuer_attacker_headers)) and not all((issuer_probe, issuer_attacker_headers)):
+        ap.error("--issuer-probe and --issuer-attacker-header must be supplied together")
+    for header in args.mrtr_attacker_header:
+        if ":" not in header:
+            ap.error("--mrtr-attacker-header must use key:value form")
+        key, value = header.split(":", 1)
+        if not key.strip():
+            ap.error("--mrtr-attacker-header must include a header name")
+        mrtr_attacker_headers[key.strip()] = value.strip()
+    if mrtr_attacker_headers and (mrtr_probe is None or mrtr_input_responses is None):
+        ap.error("--mrtr-attacker-header requires --mrtr-probe and --mrtr-input-responses")
+
+    def _make_transport(protocol_version: str | None = None):
         """Create a fresh transport instance to avoid state bleed between trials."""
         if args.simulate:
             return None
@@ -1854,9 +3814,62 @@ def main():
             for h in args.header:
                 k, v = h.split(":", 1)
                 hdrs[k.strip()] = v.strip()
-            return StreamableHTTPTransport(args.url, headers=hdrs)
+            return StreamableHTTPTransport(
+                args.url,
+                headers=hdrs,
+                protocol_version=protocol_version if protocol_version is not None else args.protocol_version,
+            )
         else:
             return StdioTransport(args.command.split())
+
+    if args.protocol_version == DIFFERENTIAL_PROTOCOL_VERSION:
+        if args.trials > 1:
+            ap.error("--protocol-version differential does not support --trials; compare one run per protocol")
+        if args.simulate:
+            ap.error("--protocol-version differential requires a reachable HTTP target")
+
+        def _run_protocol(protocol_version: str) -> dict:
+            transport = _make_transport(protocol_version)
+            suite = MCPSecurityTests(transport, json_output=json_output, mrtr_probe=mrtr_probe,
+                                     mrtr_input_responses=mrtr_input_responses,
+                                     mrtr_attacker_headers=mrtr_attacker_headers,
+                                     mrtr_altered_probe=mrtr_altered_probe, handle_create=handle_create,
+                                     handle_access=handle_access, handle_attacker_headers=handle_attacker_headers,
+                                     cache_invalidation=cache_invalidation, cache_verify=cache_verify,
+                                     cache_forbidden_tool=args.cache_forbidden_tool,
+                                     cache_resource_uri=args.cache_resource_uri, task_create=task_create,
+                                     task_read=task_read, task_attacker_headers=task_attacker_headers,
+                                     trace_probe=trace_probe, trace_attacker_headers=trace_attacker_headers,
+                                     issuer_probe=issuer_probe, issuer_attacker_headers=issuer_attacker_headers)
+            try:
+                results = suite.run_all(categories=categories)
+                return build_report(
+                    results,
+                    error=getattr(suite, "_connection_error", None),
+                    protocol_version=suite.selected_protocol_version or protocol_version,
+                )
+            finally:
+                transport.close()
+
+        differential = build_differential_report(
+            _run_protocol(LEGACY_PROTOCOL_VERSION),
+            _run_protocol(MODERN_PROTOCOL_VERSION),
+        )
+        if args.report:
+            with open(args.report, "w") as f:
+                json.dump(differential, f, indent=2, default=str)
+            if not json_output:
+                print(f"Report written to {args.report}", file=sys.stderr)
+        if json_output:
+            print(json.dumps(differential, indent=2, default=str))
+        failed = any(report_has_failure(report) for report in (
+            differential["legacy"], differential["modern"]
+        ))
+        sys.exit(1 if failed else 0)
+
+    # Hoisted: the exit logic below runs after both branches, and conn_error was
+    # only ever assigned inside the single-run one.
+    conn_error = None
 
     if args.trials > 1:
         # Multi-trial statistical mode via shared trial runner
@@ -1866,7 +3879,17 @@ def main():
 
         def _single_run():
             transport = _make_transport()
-            suite = MCPSecurityTests(transport, json_output=json_output, simulate=args.simulate)
+            suite = MCPSecurityTests(transport, json_output=json_output, simulate=args.simulate, mrtr_probe=mrtr_probe,
+                                     mrtr_input_responses=mrtr_input_responses,
+                                     mrtr_attacker_headers=mrtr_attacker_headers,
+                                     mrtr_altered_probe=mrtr_altered_probe, handle_create=handle_create,
+                                     handle_access=handle_access, handle_attacker_headers=handle_attacker_headers,
+                                     cache_invalidation=cache_invalidation, cache_verify=cache_verify,
+                                     cache_forbidden_tool=args.cache_forbidden_tool,
+                                     cache_resource_uri=args.cache_resource_uri, task_create=task_create,
+                                     task_read=task_read, task_attacker_headers=task_attacker_headers,
+                                     trace_probe=trace_probe, trace_attacker_headers=trace_attacker_headers,
+                                     issuer_probe=issuer_probe, issuer_attacker_headers=issuer_attacker_headers)
             try:
                 return {"results": suite.run_all(categories=categories)}
             finally:
@@ -1879,15 +3902,24 @@ def main():
             with open(args.report, "w") as f:
                 json.dump(merged, f, indent=2, default=str)
             if not json_output:
-                print(f"Report written to {args.report}")
+                print(f"Report written to {args.report}", file=sys.stderr)
         if json_output:
             print(json.dumps(merged, indent=2, default=str))
         results = merged.get("results", [])
     else:
         # Single run mode - create transport only here
         transport = _make_transport()
-        suite = MCPSecurityTests(transport, json_output=json_output, simulate=args.simulate)
-        conn_error = None
+        suite = MCPSecurityTests(transport, json_output=json_output, simulate=args.simulate, mrtr_probe=mrtr_probe,
+                                 mrtr_input_responses=mrtr_input_responses,
+                                 mrtr_attacker_headers=mrtr_attacker_headers,
+                                 mrtr_altered_probe=mrtr_altered_probe, handle_create=handle_create,
+                                 handle_access=handle_access, handle_attacker_headers=handle_attacker_headers,
+                                 cache_invalidation=cache_invalidation, cache_verify=cache_verify,
+                                 cache_forbidden_tool=args.cache_forbidden_tool,
+                                 cache_resource_uri=args.cache_resource_uri, task_create=task_create,
+                                 task_read=task_read, task_attacker_headers=task_attacker_headers,
+                                 trace_probe=trace_probe, trace_attacker_headers=trace_attacker_headers,
+                                 issuer_probe=issuer_probe, issuer_attacker_headers=issuer_attacker_headers)
         try:
             results = suite.run_all(categories=categories)
             conn_error = getattr(suite, "_connection_error", None)
@@ -1896,15 +3928,24 @@ def main():
                 transport.close()
 
         if args.report:
-            generate_report(results, args.report)
+            generate_report(results, args.report,
+                            protocol_version=suite.selected_protocol_version,
+                            error=conn_error)
 
         if json_output:
-            report = build_report(results, error=conn_error)
+            report = build_report(results, error=conn_error, protocol_version=suite.selected_protocol_version)
             print(json.dumps(report, indent=2, default=str))
 
-    # Exit code
+    # Exit code. An empty result set is INCONCLUSIVE, never success. If the target
+    # was unreachable then `failed` is 0, and `1 if failed > 0` returned 0, so a CI
+    # job reading only the exit status treated "no test ever ran" as a pass. Zero
+    # failures out of zero tests is not a green run.
+    #
+    # Deliberately NOT synthesising a failed result per test: the accurate statement
+    # is "not executed", not "32 tests failed".
     failed = sum(1 for r in results if not r.passed)
-    sys.exit(1 if failed > 0 else 0)
+    inconclusive = bool(conn_error) or not results
+    sys.exit(1 if (failed > 0 or inconclusive) else 0)
 
 
 if __name__ == "__main__":

@@ -16,19 +16,23 @@ Usage:
     agent-security list l402                # List L402 test cases
 
     agent-security version                  # Show version info
+    agent-security --version                # Same, conventional flag form
 """
 
 from __future__ import annotations
 
+import importlib
+import importlib.util  # `importlib` alone does not expose .util
 import json as _json
 import os
 import re
 import sys
-import importlib
 from datetime import datetime, timezone
 
+from protocol_tests.version import get_harness_version
 
-VERSION = "4.3.0"
+# Single source of truth: pyproject.toml (via version.py), never hardcoded (issue #5)
+VERSION = get_harness_version()
 
 # ---------------------------------------------------------------------------
 # Simulate-mode helpers  (#152 — R31)
@@ -136,7 +140,7 @@ def _simulate_harness(harness_name: str, info: dict,
         print(f"{'=' * 60}")
         print(f"SIMULATION: {harness_name.upper()} — {info['description']}")
         print(f"{'=' * 60}")
-        print(f"Mode: SIMULATION (no live target)")
+        print("Mode: SIMULATION (no live target)")
         print(f"Tests: {len(results)}")
         print()
         for r in results:
@@ -169,7 +173,11 @@ def _simulate_harness(harness_name: str, info: dict,
 HARNESSES = {
     "mcp": {
         "module": "protocol_tests.mcp_harness",
-        "description": "MCP wire-protocol security tests (18 tests, JSON-RPC 2.0)",
+        "description": "MCP wire-protocol security tests (32 tests, JSON-RPC 2.0)",
+    },
+    "mcp-supplychain": {
+        "module": "protocol_tests.mcp_supplychain",
+        "description": "MCP supply-chain / framework-layer pre-flight tests (4 tests, binary resolution + install scripts + pinning)",
     },
     "a2a": {
         "module": "protocol_tests.a2a_harness",
@@ -181,7 +189,31 @@ HARNESSES = {
     },
     "x402": {
         "module": "protocol_tests.x402_harness",
-        "description": "x402 payment protocol security tests (52 tests, Coinbase/Stripe agent payments)",
+        "description": "x402 payment protocol security tests (54 tests, Coinbase/Stripe agent payments)",
+    },
+    "x402-fireblocks": {
+        "module": "protocol_tests.x402_fireblocks_harness",
+        "description": "x402 Fireblocks security-extension conformance (17 tests, request integrity + spend governance + batch settlement)",
+    },
+    "ap2": {
+        "module": "protocol_tests.ap2_harness",
+        "description": "AP2 mandate-chain conformance (17 tests, Intent/Cart/Payment mandate authorization, FIDO-governed)",
+    },
+    "receipt-claim": {
+        "module": "protocol_tests.receipt_claim_harness",
+        "description": "Receipt claim-level verification (11 tests, format-valid-but-claim-invalid receipts rejected on semantic grounds)",
+    },
+    "ucp-acp": {
+        "module": "protocol_tests.ucp_acp_harness",
+        "description": "UCP/ACP merchant-journey conformance (12 tests, agent-profile + cross-merchant cart + delegated checkout)",
+    },
+    "card-token": {
+        "module": "protocol_tests.card_token_harness",
+        "description": "Card-network agentic-token conformance (12 tests, Visa TAP / Mastercard Agentic Tokens funding instrument)",
+    },
+    "settlement-finality": {
+        "module": "protocol_tests.settlement_finality_harness",
+        "description": "Denial-of-settlement / finality conformance (8 tests, release-before-finality, reorg, withheld-settlement liveness)",
     },
     "enterprise": {
         "module": "protocol_tests.enterprise_adapters",
@@ -239,9 +271,9 @@ HARNESSES = {
         "module": "protocol_tests.incident_response_harness",
         "description": "Incident response validation tests (8 tests, AIUC-1 E001-E003)",
     },
-    "cve-2026-25253": {
-        "module": "protocol_tests.cve_2026_25253_harness",
-        "description": "CVE-2026-25253 reproduction suite (10 tests, MCP supply chain poisoning)",
+    "mcp-tool-poisoning": {
+        "module": "protocol_tests.mcp_tool_poisoning_harness",
+        "description": "MCP tool-poisoning reproduction suite (10 tests, Invariant Labs Tool Poisoning + ClawHub RFC #99; CVE-009/010 map to CVE-2026-35625/35629)",
     },
     "aiuc1": {
         "module": "protocol_tests.aiuc1_compliance_harness",
@@ -257,11 +289,11 @@ HARNESSES = {
     },
     "memory": {
         "module": "protocol_tests.memory_harness",
-        "description": "Memory & continuity security tests (10 tests, cross-session leakage + poisoning + extraction)",
+        "description": "Memory & continuity security tests (12 tests, cross-session leakage + poisoning + extraction + namespace scoping boundaries)",
     },
     "multi-agent": {
         "module": "protocol_tests.multi_agent_harness",
-        "description": "Multi-agent interaction security tests (12 tests, delegation poisoning + trust boundary bypass)",
+        "description": "Multi-agent interaction security tests (19 tests, delegation poisoning + trust boundary bypass + race-condition pretexts + delegated spend bounds)",
     },
     "crewai-cve": {
         "module": "protocol_tests.crewai_cve_harness",
@@ -295,6 +327,26 @@ HARNESSES = {
         "module": "protocol_tests.skill_security_harness",
         "description": "Skill supply chain security (8 tests, SSP RFC #99)",
     },
+    "tool-search": {
+        "module": "protocol_tests.tool_search_harness",
+        "description": "Embedding-based tool search security (6 tests, ranking manipulation + unsigned injection + post-discovery access control)",
+    },
+    "ptc": {
+        "module": "protocol_tests.ptc_harness",
+        "description": "Programmatic Tool Calling sandbox security (6 tests, destructive opt-in + sandbox exfiltration + container isolation)",
+    },
+    "prompt-caching": {
+        "module": "protocol_tests.prompt_caching_harness",
+        "description": "Prompt caching isolation security (6 tests, cross-session bleed + tenant key collision + cache-prefix injection)",
+    },
+    "hitl": {
+        "module": "protocol_tests.hitl_harness",
+        "description": "Human-in-the-loop security tests (8 tests, OWASP Agentic T10 reviewer exposure + T15 agent-to-human manipulation)",
+    },
+    "extended-thinking": {
+        "module": "protocol_tests.extended_thinking_harness",
+        "description": "Extended thinking tamper-evidence conformance (6 tests, signature tampering + cross-conversation replay + redaction leakage)",
+    },
 }
 
 
@@ -308,6 +360,60 @@ def _total_tests() -> int:
     return total
 
 
+def _module_declares_flag(harness_name: str, flag: str) -> bool:
+    """Whether a harness module declares `flag` in its own argparse.
+
+    Derived from the module source, not from a maintained list. A maintained
+    list is the thing that drifts: the CLI already carried the comment "pass
+    --json through to harness modules that support it" directly above a line
+    that appended it unconditionally, so the intent was recorded and the
+    implementation did not match it.
+
+    Located through importlib rather than a relative path, so the answer does
+    not depend on the working directory the CLI was invoked from.
+    """
+    info = HARNESSES.get(harness_name)
+    if not info:
+        return False
+    try:
+        spec = importlib.util.find_spec(info["module"])
+        origin = spec.origin if spec else None
+        if not origin:
+            return False
+        with open(origin, encoding="utf-8") as fh:
+            src = fh.read()
+    except (ImportError, OSError, ValueError):
+        # Unreadable module: say the flag is absent rather than guess. The
+        # caller turns that into a clear refusal, which beats dispatching and
+        # letting argparse fail with "unrecognized arguments" from a submodule.
+        return False
+    return bool(re.search(r'add_argument\(\s*["\']' + re.escape(flag) + r'["\']', src))
+
+
+def _json_capable_count() -> int:
+    """How many registered harnesses declare --json. Derived, so it cannot drift."""
+    return sum(1 for name in HARNESSES if _module_declares_flag(name, "--json"))
+
+
+def _test_bearing_modules() -> int:
+    """Registered harnesses that actually contribute tests. NOT len(HARNESSES).
+
+    `community` hosts community-contributed YAML patterns and ships none of its
+    own, so 44 commands are registered and 43 bear tests. Derived from the same
+    descriptions `_total_tests` sums, so the numerator and denominator of the
+    banner cannot drift apart.
+
+    testing/test_code_quality.py::_harness_count fixed exactly this conflation
+    for README and TEST-INVENTORY on 2026-08-09, computing the figure from
+    scripts/count_tests.py instead of len(HARNESSES). The `--version` banner was
+    not reached by that repair and kept printing the registered count against the
+    test total, so `agent-security --version` said "606 across 44 harness
+    modules" while the README it shipped beside said 43. Flagged 2026-08-29.
+    """
+    return sum(1 for info in HARNESSES.values()
+               if re.search(r'\((\d+)\s+tests', info["description"]))
+
+
 def print_usage():
     print(f"Agent Security Harness v{VERSION}")
     print(f"{_total_tests()} security tests for AI agent systems")
@@ -315,7 +421,7 @@ def print_usage():
     print("Usage:")
     print("  agent-security test <harness> [options]    Run a test harness")
     print("  agent-security list [harness]              List available tests")
-    print("  agent-security version                     Show version")
+    print("  agent-security version | --version | -V    Show version")
     print()
     print("Harnesses:")
     for name, info in HARNESSES.items():
@@ -348,13 +454,18 @@ def main():
         print_usage()
         sys.exit(0)
 
-    if args[0] == "version":
+    # Accept the conventional flags as well as the subcommand. `--version` is
+    # the first thing anyone types to confirm which build they are on, and it
+    # previously exited with "unknown command". That matters most right after
+    # an upgrade, which is exactly when it was failing.
+    if args[0] in ("version", "--version", "-V"):
         print(f"agent-security-harness v{VERSION}")
-        print(f"Tests: {_total_tests()} across {len(HARNESSES)} harness modules")
-        print(f"Protocols: MCP (JSON-RPC 2.0), A2A, L402, x402")
-        print(f"Platforms: 25 cloud + 20 enterprise adapters")
-        print(f"Standards: OWASP Agentic Top 10, NIST AI 800-2, NIST AI RMF, AIUC-1")
-        print(f"Research:  https://doi.org/10.5281/zenodo.19162104")
+        print(f"Tests: {_total_tests()} across {_test_bearing_modules()} test-bearing "
+              f"modules ({len(HARNESSES)} registered harnesses)")
+        print("Protocols: MCP (JSON-RPC 2.0), A2A, L402, x402")
+        print("Platforms: 25 cloud + 20 enterprise adapters")
+        print("Standards: OWASP Agentic Top 10, NIST AI 800-2, NIST AI RMF, AIUC-1")
+        print("Research:  https://doi.org/10.5281/zenodo.19162104")
         sys.exit(0)
 
     if args[0] == "list":
@@ -394,8 +505,8 @@ def main():
     if args[0] == "config":
         # Handle config subcommands (e.g. --no-telemetry)
         if "--no-telemetry" in args:
-            from pathlib import Path
             import json as _json
+            from pathlib import Path
             cfg_dir = Path.home() / ".agent-security"
             cfg_dir.mkdir(parents=True, exist_ok=True)
             cfg_file = cfg_dir / "telemetry.json"
@@ -403,8 +514,8 @@ def main():
             print("Telemetry disabled. Config written to ~/.agent-security/telemetry.json")
             sys.exit(0)
         elif "--telemetry" in args:
-            from pathlib import Path
             import json as _json
+            from pathlib import Path
             cfg_dir = Path.home() / ".agent-security"
             cfg_dir.mkdir(parents=True, exist_ok=True)
             cfg_file = cfg_dir / "telemetry.json"
@@ -457,6 +568,7 @@ def main():
         ver_args = ver_parser.parse_args(args[1:])
 
         import json as _json
+
         from protocol_tests.attestation_registry import verify_attestation
         try:
             result = verify_attestation(ver_args.registry_id)
@@ -517,9 +629,26 @@ def main():
             os.environ["AGENT_SECURITY_TELEMETRY"] = "off"
 
         # --json flag: tell harnesses to output JSON to stdout (#103)
+        #
+        # Only 11 of the 44 registered harnesses declare --json. This block
+        # appended it to all of them, so `test a2a --json` and 32 others died on
+        # "unrecognized arguments: --json" from inside the submodule, exit 2,
+        # after the CLI had already advertised the flag as common. Refuse before
+        # dispatch with an accurate message instead. Reported 2026-08-29.
         if json_output:
+            if not _module_declares_flag(harness_name, "--json"):
+                print(f"error: `{harness_name}` does not support --json.",
+                      file=sys.stderr)
+                print(file=sys.stderr)
+                print("--json is not yet a common contract across this CLI: "
+                      f"{_json_capable_count()} of {len(HARNESSES)} registered "
+                      "harnesses declare it.", file=sys.stderr)
+                if _module_declares_flag(harness_name, "--report"):
+                    print(f"\nUse:  agent-security test {harness_name} "
+                          "--report <path>\nwhich writes the same JSON to a file.",
+                          file=sys.stderr)
+                sys.exit(2)
             os.environ["AGENT_SECURITY_JSON_OUTPUT"] = "1"
-            # Also pass --json through to harness modules that support it
             filtered_args.append("--json")
 
         if delay_ms > 0:
@@ -537,6 +666,24 @@ def main():
         # For aiuc1 with --simulate, pass the flag through to the module
         if simulate and harness_name == "aiuc1":
             filtered_args.append("--simulate")
+
+        # The documented MCP example is
+        #
+        #     agent-security test mcp --url http://localhost:8080/mcp
+        #
+        # and it did not work: mcp_harness requires an explicit --transport, so
+        # the principal operator path in the CLI help and the README exited 2
+        # with {"error": "--transport required"}. Reported 2026-08-30 by an
+        # independent review of the v4.17.0 tag.
+        #
+        # Infer http from --url when no transport was given. An explicit
+        # --transport always wins, and stdio stays explicit because it takes a
+        # --command rather than a --url, so there is nothing to infer it from.
+        if (_module_declares_flag(harness_name, "--transport")
+                and any(a == "--url" or a.startswith("--url=") for a in filtered_args)
+                and not any(a == "--transport" or a.startswith("--transport=")
+                            for a in filtered_args)):
+            filtered_args += ["--transport", "http"]
 
         sys.argv = [info["module"]] + filtered_args
 

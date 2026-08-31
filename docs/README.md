@@ -25,6 +25,12 @@ This directory contains detailed documentation for the Agent Security Harness fr
 |---|---|
 | [../agent-fabric-red-blue-team-spec.md](../agent-fabric-red-blue-team-spec.md) | **Original specification** - 20 STRIDE scenarios, architecture overview, threat model |
 | [CASE_STUDY_FALSE_PASS.md](CASE_STUDY_FALSE_PASS.md) | **False pass case study** - Analysis of security testing failure modes |
+| [VERIFICATION-DESIGN-DEFECT.md](VERIFICATION-DESIGN-DEFECT.md) | **Acceptance criteria satisfiable without the mechanism** - five recorded instances across four systems and three authors, with the diagnostic question and the remedies that held |
+| [research/DIAGNOSTIC-AGENT-CONTROLS-2026-08.md](research/DIAGNOSTIC-AGENT-CONTROLS-2026-08.md) | Private research note: vendor-neutral evaluation design for production diagnostic-agent authority and receipts |
+| [REPRODUCING.md](REPRODUCING.md) | **Independent reproduction** - what counts as I1, the pinned RCL corpus, and the commitment to publish contradicting results |
+| [EVIDENCE-CLASS-TAXONOMY.md](EVIDENCE-CLASS-TAXONOMY.md) | **E1-E5 evidence classes and the I0-I2 independence axis** - what a result establishes, and about which system under test |
+| [attestation-registry.md](attestation-registry.md) | **Attestation registry client** - opt-in publishing, sensitive-field stripping, no default endpoint |
+| [ATTESTATION-REGISTRY-SERVER-CONTRACT.md](ATTESTATION-REGISTRY-SERVER-CONTRACT.md) | **Registry server contract** - what a submission establishes (I0), the eight receive obligations, and offline verification that does not require trusting the operator |
 
 ## Executive Materials  
 
@@ -58,24 +64,26 @@ This directory contains detailed documentation for the Agent Security Harness fr
 
 ## Framework Architecture
 
-The Agent Security Harness is organized into 9 core test modules:
+The harness spans 43 test-bearing modules. A representative subset (protocol
+harnesses) is shown below; see [TEST-INVENTORY.md](TEST-INVENTORY.md) for the
+complete per-module breakdown:
 
 ```
 agent-security-harness/
 ├── protocol_tests/           # Core test harnesses
-│   ├── mcp_harness.py       # MCP (JSON-RPC 2.0) - 10 tests
-│   ├── a2a_harness.py       # A2A (Agent-to-Agent) - 12 tests  
+│   ├── mcp_harness.py       # MCP (JSON-RPC 2.0) - 32 tests
+│   ├── a2a_harness.py       # A2A (Agent-to-Agent) - 13 tests  
 │   ├── l402_harness.py      # L402 (Payment protocol) - 33 tests
-│   ├── framework_adapters.py # LangChain, CrewAI, AutoGen - 21 tests
-│   ├── enterprise_adapters.py # SAP, Salesforce, etc. - 57 tests
+│   ├── x402_harness.py      # x402 (Payment protocol) - 52 tests
+│   ├── framework_adapters.py # LangChain, CrewAI, AutoGen - 15 tests
+│   ├── enterprise_adapters.py # SAP, Salesforce, etc. - 31 tests
 │   ├── gtg1002_simulation.py # GTG-1002 APT campaign - 17 tests
 │   ├── advanced_attacks.py  # Multi-step attack patterns - 10 tests
 │   └── identity_harness.py  # NIST NCCoE identity/auth - 18 tests
-├── red_team_automation.py   # Application-layer scenarios - 30 tests
 └── docs/                    # Documentation (this directory)
 ```
 
-**Total: 189 security tests**
+**Total: 608 security tests across 43 test-bearing modules** (verified 2026-08-11 via `scripts/count_tests.py`)
 
 ---
 

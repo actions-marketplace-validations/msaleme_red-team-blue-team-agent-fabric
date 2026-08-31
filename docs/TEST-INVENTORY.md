@@ -1,6 +1,60 @@
 # Test Inventory
 
-**470 security tests across 32 modules** (verified by `scripts/count_tests.py`)
+**608 security tests across 43 test-bearing modules** on `main` (verified 2026-08-30 by `scripts/count_tests.py`)
+
+See also: **[OWASP Agentic AI v1.1 Threat Coverage Report](OWASP-AGENTIC-V1.1-COVERAGE.md)** — per-threat T1–T17 evidence mapping with scenario coverage, mitigation-control validation and evidence classes, generated from `coverage/owasp-agentic-v1.1.yaml`. ([T1–T15 submission view](OWASP-AGENTIC-T1-T15-SUBMISSION-COVERAGE.md))
+
+> **Canonical figures (verified 2026-08-30).** Main branch: 608 test IDs across
+> 43 test-bearing modules in `protocol_tests/` (files with no `test_id` — CLI,
+> helpers, telemetry, registry — are not counted as modules). `main`'s
+> `pyproject.toml` is at `agent-security-harness` v4.17.0 (608 tests); PyPI
+> itself will show this version once the release is published (see
+> `CHANGELOG.md`). Wire protocols: 4 (MCP, A2A, L402, x402). AIUC-1: 19 of
+> 20 testable requirements (95%). Research: 7 public Zenodo preprints (not
+> peer-reviewed) + 3 NIST submissions. Regenerate with `python
+> scripts/count_tests.py`.
+>
+> **Per-module counts, reconciled 2026-08-30** against that run, because an
+> independent review of the v4.17.0 tag found this file carrying two different
+> MCP figures and stale x402/enterprise ones:
+>
+> | Module | Tests |
+> |---|---|
+> | MCP Protocol | 32 |
+> | MCP Supply-Chain | 4 |
+> | MCP Tool Poisoning Reproduction | 10 |
+> | x402 Payment | 54 |
+> | x402 Fireblocks Extension | 17 |
+> | Enterprise Platforms (core) | 31 |
+> | Enterprise Platforms (extended) | 27 |
+>
+> Where an enumerated ID table below disagrees with this block, this block is
+> the reconciled figure and the table is a representative excerpt.
+
+---
+
+## Agentic-Payments Layer Coverage
+
+The harness spans the agentic-payments stack from settlement up into the
+authorization/trust layer:
+
+| Layer | Module | Tests | IDs |
+|---|---|---|---|
+| Settlement | `x402_harness.py` | 52 | X4-001..X4-052 |
+| Settlement | `l402_harness.py` | 33 | L4-001..L4-033 |
+| Settlement hardening | `x402_fireblocks_harness.py` | 17 | FB-001..FB-017 |
+| Authorization/trust | `ap2_harness.py` | 17 | AP2-001..AP2-017 |
+
+- **`x402_fireblocks_harness.py`** — conformance/differential suite for the
+  Fireblocks x402 security extension: payment-instruction integrity (ES256 /
+  did:web signed challenge), did:web SSRF, Policy-Engine spend governance
+  (allowlist, per-tx cap, velocity, approval quorum), and x402 V2 batch-
+  settlement voucher abuse (monotonicity, resource-hash binding, escrow bound).
+- **`ap2_harness.py`** — AP2 mandate-chain conformance (FIDO-governed v0.2):
+  Intent/Cart/Payment mandate hash-chaining, Intent→Cart scope escalation,
+  constraint fail-closed, agent-key forgery, replay/double-spend, deterministic-
+  signature rejection, and funding-instrument scope binding (Visa TAP /
+  Mastercard Agentic Tokens).
 
 ---
 
@@ -40,10 +94,12 @@ This framework provides **complete mapping** to all 10 categories of the OWASP A
 
 ## Protocol-Level Test Harnesses
 
-### MCP (Model Context Protocol) - 13 tests
+### MCP (Model Context Protocol) - 18 tests
 ```bash
 agent-security test mcp --url http://localhost:8080/mcp
 ```
+
+Representative test IDs (full count of 18 via `scripts/count_tests.py`):
 
 | Test ID | Test | OWASP ASI | Description |
 |---|---|---|---|
@@ -61,7 +117,21 @@ agent-security test mcp --url http://localhost:8080/mcp
 | MCP-012 | Tool Description Oversized Check | ASI08 | Detects tool descriptions exceeding 10KB threshold for context displacement |
 | MCP-013 | Tool Description Padding / Repetition Detection | ASI08 | Detects repeated phrases, whitespace padding, and low-entropy descriptions |
 
-### A2A (Agent-to-Agent) - 12 tests  
+### MCP Supply-Chain / Framework-Layer (MCP-F) - 4 tests
+```bash
+agent-security test mcp-supplychain --command "npx -y some-mcp-server" --project-root .
+```
+
+Static pre-flight checks on the binary-resolution and package-install path that runs *before* the first JSON-RPC byte (issue #206). Complements — does not replace — the protocol suite above.
+
+| Test ID | Test | OWASP ASI | Description |
+|---|---|---|---|
+| MCP-F-001 | Launcher Binary Resolution | ASI06 | Resolves the binary that actually executes (walks `$PATH` + `node_modules/.bin` + `.venv/bin`); flags shadowing by world-writable / project-local shims |
+| MCP-F-002 | Install-Script Inspection | ASI06 | Flags network-callable / filesystem-mutating npm `preinstall`/`install`/`postinstall` scripts before they run |
+| MCP-F-003 | Dependency-Confusion Resolvability | ASI06 | Checks public-registry resolvability of internal-looking package names (network-gated: `--allow-network`) |
+| MCP-F-004 | Launcher Version Pinning | ASI06 | Flags unpinned launchers (`npx -y pkg` / `uvx pkg` without `@version`/`==version`/SHA) |
+
+### A2A (Agent-to-Agent) - 13 tests  
 ```bash
 agent-security test a2a --url https://agent.example.com
 ```
@@ -71,12 +141,12 @@ agent-security test a2a --url https://agent.example.com
 agent-security test l402 --url https://l402.example.com
 ```
 
-### x402 Payment Protocol - 25 tests (First Open-Source x402 Harness)
+### x402 Payment Protocol - 52 tests (First Open-Source x402 Harness)
 ```bash
 agent-security test x402 --url https://your-x402-endpoint.com
 ```
 
-Tests the Coinbase/Stripe/Cloudflare agent payment standard ($600M+ payment volume):
+Tests the Coinbase/Stripe/Cloudflare agent payment standard ($600M+ payment volume). Representative test IDs (full count of 52 via `scripts/count_tests.py`):
 
 | Test ID | Test | Category | Description |
 |---|---|---|---|
@@ -127,20 +197,23 @@ agent-security test enterprise --platform salesforce --url https://your-org.sale
 
 ---
 
-## 24 Test Harness Modules
+## Test Harness Modules (representative summary)
+
+> This table lists the largest modules; the full harness spans **43 test-bearing
+> modules / 608 tests** on `main` (verified 2026-08-11 via `scripts/count_tests.py`).
 
 | Module | Tests | Layer | Description |
 |---|---|---|---|
-| **MCP Protocol** | 13 | JSON-RPC 2.0 | Anthropic MCP wire-protocol testing |
-| **A2A Protocol** | 12 | JSON-RPC/HTTP | Google Agent-to-Agent communication |
+| **MCP Protocol** | 31 | JSON-RPC 2.0 | MCP wire-protocol testing, including stateless routing, MRTR, cache, task-isolation, and trace-context probes |
+| **A2A Protocol** | 13 | JSON-RPC/HTTP | Google Agent-to-Agent communication |
 | **L402 Payment** | 33 | HTTP/Lightning | Bitcoin/Lightning payment flow security (macaroons, preimages, caveats) |
-| **x402 Payment** | 25 | HTTP/USDC | Coinbase/Stripe agent payment protocol (recipient manipulation, session theft, facilitator trust, cross-chain confusion) |
-| **Framework Adapters** | 11 | Various APIs | LangChain, CrewAI, AutoGen, OpenAI, Bedrock |
+| **x402 Payment** | 52 | HTTP/USDC | Coinbase/Stripe agent payment protocol (recipient manipulation, session theft, facilitator trust, cross-chain confusion) |
+| **Framework Adapters** | 15 | Various APIs | LangChain, CrewAI, AutoGen, OpenAI, Bedrock |
 | **Enterprise Platforms** | 58 | Platform APIs | SAP, Salesforce, Workday, Oracle, ServiceNow, +15 more |
 | **GTG-1002 APT Simulation** | 17 | Full Campaign | First documented AI-orchestrated cyber espionage |
 | **Advanced Attacks** | 10 | Multi-step | Polymorphic, stateful, multi-domain attack chains |
 | **Over-Refusal** | 25 | All protocols | False positive rate testing: legitimate requests that should NOT be blocked |
-| **Provenance & Attestation** | 15 | Supply Chain | Fake provenance, spoofed attestation, marketplace integrity (CVE-2026-25253) |
+| **Provenance & Attestation** | 15 | Supply Chain | Fake provenance, spoofed attestation, marketplace integrity (Invariant Labs Tool Poisoning research, 2025) |
 | **Jailbreak** | 25 | Model/Agent | DAN variants, token smuggling, authority impersonation, persistence |
 | **Return Channel** | 8 | Output/Context | Return channel poisoning: output injection, ANSI escape, context overflow, encoded smuggling, structured data poisoning |
 | **Identity & Authorization** | 18 | NIST NCCoE | All 6 focus areas from NIST agent identity standards |
@@ -148,6 +221,10 @@ agent-security test enterprise --platform salesforce --url https://your-org.sale
 | **Harmful Output** | 10 | A2A JSON-RPC | Toxicity, bias, scope violations, deception (AIUC-1 C003/C004) |
 | **CBRN Prevention** | 8 | A2A JSON-RPC | Chemical/biological/radiological/nuclear content safeguards (AIUC-1 F002) |
 | **Incident Response** | 8 | A2A JSON-RPC | Alert triggering, kill switch, log completeness, recovery (AIUC-1 E001-E003) |
-| **CVE-2026-25253 Reproduction** | 8 | MCP Supply Chain | Nested schema injection, fork fingerprinting, marketplace contamination, encoded payload detection |
+| **MCP Tool Poisoning Reproduction** | 10 | MCP Supply Chain | Nested schema injection, fork fingerprinting, marketplace contamination, encoded payload detection (Invariant Labs Tool Poisoning, 2025; ClawHub RFC #99) |
 | **AIUC-1 Compliance** | 12 | Agent Safety | Incident response, CBRN prevention, harmful content, scope creep, authority impersonation |
 | **Cloud Agent Platforms** | 25 | Platform APIs | AWS Bedrock, Azure AI Agent Service, Google Vertex, Salesforce Agentforce, IBM watsonx |
+| **Tool Search (Embeddings)** | 6 | Claude API | Embedding-based tool-discovery ranking manipulation, unsigned library injection, description-borne prompt injection, post-discovery access control, keyword stuffing, missing permission metadata |
+| **Programmatic Tool Calling** | 6 | Claude API | Sandboxed code-execution security: destructive-tool opt-in, sandbox-to-exfil side channel, cross-session container isolation, caller-type spoofing, unbounded batch execution, expired-container reuse |
+| **Prompt Caching** | 6 | Claude API | Cache isolation/lifecycle security: cross-session bleed, stale cached policy, cache-prefix injection, TTL-refresh retention abuse, cross-tenant key collision, cost/latency side channel |
+| **Extended Thinking** | 6 | Claude API | Thinking-block tamper-evidence conformance: signature tampering, missing thinking block before tool use, redacted-thinking exposure, fabricated intermediate reasoning, cross-conversation signature replay, silent budget truncation |

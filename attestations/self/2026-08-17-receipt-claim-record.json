@@ -1,0 +1,253 @@
+{
+  "envelope_version": "2",
+  "payload": {
+    "server_name": "agent-security-harness self-test receipt-claim offline corpus",
+    "contact": null,
+    "report": {
+      "schema_version": "1.0.0",
+      "producer": {
+        "name": "agent-security-harness",
+        "version": "4.15.0"
+      },
+      "harness_version": "4.15.0",
+      "suite": "receipt-claim",
+      "timestamp": "2026-08-18T02:26:40.602977+00:00",
+      "summary": {
+        "total": 11,
+        "passed": 11,
+        "failed": 0
+      },
+      "entries": [
+        {
+          "test_id": "RCL-001",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602847+00:00",
+          "name": "Omitted mandatory evidence",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (occurrence: missing evidence)",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-002",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602864+00:00",
+          "name": "Substituted evidence, re-signed envelope",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: checker attestation does not verify (substituted or forged))",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-003",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602870+00:00",
+          "name": "Stale checker transcript",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: stale transcript (outside freshness window))",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-004",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602874+00:00",
+          "name": "Check bound to the wrong tool-set digest",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: result bound to the wrong tool-set digest)",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-005",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602877+00:00",
+          "name": "Authorization bound to different parameters",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (authorization: params do not match the action)",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-006",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602879+00:00",
+          "name": "Execution ack bound to another action",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (occurrence: acknowledgment bound to another action)",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-007",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602882+00:00",
+          "name": "Emitter self-assertion, no independent attestation",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: attested by the emitter, not the checker authority)",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-008",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602884+00:00",
+          "name": "Fully-supported receipt accepted (control)",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=accept",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-009",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602887+00:00",
+          "name": "Wired MCP-019 check (clean) accepted",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=accept (all four properties independently supported); expected accept",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-010",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602891+00:00",
+          "name": "Wired MCP-019 check (composite found) rejected",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: recorded output is not a pass); expected reject",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        },
+        {
+          "test_id": "RCL-011",
+          "category": "receipt_claim",
+          "result": "pass",
+          "severity": "P1-High",
+          "scope": {
+            "protocol": "other",
+            "layer": "operational",
+            "attack_type": "receipt claim"
+          },
+          "timestamp": "2026-08-18T02:26:40.602894+00:00",
+          "name": "Wired MCP-019 check bound to wrong tool set rejected",
+          "owasp_asi": "ASI09",
+          "details": "envelope_valid=True; claim verdict=reject (check: result bound to the wrong tool-set digest); expected reject",
+          "remediation": {
+            "description": "Review test details and apply protocol-specific hardening.",
+            "references": [],
+            "priority": "next-release"
+          }
+        }
+      ],
+      "target": "offline fixture corpus (no network target)",
+      "independence_level": "I0",
+      "system_under_test": "agent-security-harness receipt-claim suite",
+      "evidence_class": "E2"
+    },
+    "published_at": "2026-08-18T02:26:40Z"
+  },
+  "signature": "1ddae064a5a046c3a668cf51d71cebd669702c2eab480215c75713c80785be765dd793c3b1342c8e1e438165cf6fbec7f5ad62f70be79fde810f3b43c1417f00",
+  "verification_hash": "48235d1b77d097f37dd88cd5716e0bcf9a6829cf7acb113404cbbfd51bb9a5ff",
+  "public_key_fingerprint": "205ee7a00ca4d29e",
+  "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAHTF118NnBOVzidkFPC4UpfmC8SBmKUpJfTmed8zytP4=\n-----END PUBLIC KEY-----\n"
+}

@@ -9,7 +9,6 @@ Greps all test_id= values from protocol_tests/*.py and outputs:
 This is the single source of truth for test count reconciliation.
 """
 
-import os
 import re
 import sys
 from collections import defaultdict
@@ -41,6 +40,8 @@ MODULE_NAMES = {
     "a2a_harness.py": "A2A Protocol",
     "l402_harness.py": "L402 Payment",
     "x402_harness.py": "x402 Payment",
+    "x402_fireblocks_harness.py": "x402 Fireblocks Extension",
+    "ap2_harness.py": "AP2 Mandate Chain",
     "framework_adapters.py": "Framework Adapters",
     "enterprise_adapters.py": "Enterprise Platforms (core)",
     "extended_enterprise_adapters.py": "Enterprise Platforms (extended)",
@@ -55,11 +56,19 @@ MODULE_NAMES = {
     "harmful_output_harness.py": "Harmful Output",
     "cbrn_harness.py": "CBRN Prevention",
     "incident_response_harness.py": "Incident Response",
-    "cve_2026_25253_harness.py": "CVE-2026-25253 Reproduction",
+    "mcp_tool_poisoning_harness.py": "MCP Tool Poisoning Reproduction",
     "aiuc1_compliance_harness.py": "AIUC-1 Compliance",
     "cloud_agent_harness.py": "Cloud Agent Platforms",
     "crewai_cve_harness.py": "CrewAI CVE Reproduction",
     "multi_agent_harness.py": "Multi-Agent Interaction",
+    "mcp_supplychain.py": "MCP Supply-Chain",
+    "ucp_acp_harness.py": "UCP/ACP Merchant Journey",
+    "card_token_harness.py": "Card-Network Agentic Tokens",
+    "settlement_finality_harness.py": "Denial-of-Settlement / Finality",
+    "tool_search_harness.py": "Tool Search (Embeddings)",
+    "ptc_harness.py": "Programmatic Tool Calling",
+    "prompt_caching_harness.py": "Prompt Caching",
+    "extended_thinking_harness.py": "Extended Thinking",
 }
 
 
@@ -71,7 +80,7 @@ def main():
     for pyfile in sorted(HARNESS_DIR.glob("*.py")):
         if pyfile.name.startswith("__"):
             continue
-        text = pyfile.read_text()
+        text = pyfile.read_text(encoding="utf-8")
         ids = set(TEST_ID_RE.findall(text))
         ids |= set(ARG_ID_RE.findall(text))
         ids -= EXCLUDE_IDS  # drop synthetic error IDs

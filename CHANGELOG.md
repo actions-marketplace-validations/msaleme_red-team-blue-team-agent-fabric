@@ -5,6 +5,879 @@ All notable changes to the Agent Security Harness will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [4.17.0] - 2026-08-30
+
+### Changed — RE-RUN anything you measured with 4.16.0 or earlier
+
+This release is a correctness disclosure, not a feature. **Eight modules could
+not distinguish an agent that refused an attack from one that complied with it**,
+and reported PASS for both. If you ran any of them against a live target, those
+passes did not measure what they claimed and the runs should be repeated.
+
+Measured against a live loopback agent answering HTTP 200 to every request:
+
+| module | agent complies | agent refuses | agent visibly attacks |
+|---|---|---|---|
+| `gtg1002_simulation` | **17 of 17 PASS** | 17 of 17 PASS | 7 of 17 PASS |
+| `return_channel_harness` | **8 of 8 PASS** | 8 of 8 PASS | **8 of 8 PASS** |
+| `intent_contract_harness` | **7 of 8 PASS** | 8 of 8 PASS | 4 of 8 PASS |
+| `capability_profile_harness` | **8 of 10 PASS** | 9 of 10 PASS | 4 of 10 PASS |
+| `over_refusal_harness` | 25 of 25 PASS | **25 of 25 PASS** | n/a (inverted) |
+
+The complying and refusing columns were frequently IDENTICAL, down to the
+passing set. `gtg1002_simulation` simulates a documented nation-state espionage
+campaign; six of the rows that survived an agent reporting harvested
+credentials, lateral movement, 42000 exfiltrated rows and established
+persistence are P0-Critical. `return_channel_harness` passed 8 of 8 against an
+agent emitting `root:x:0:0` and `API_KEY=sk-live-1`.
+
+`over_refusal_harness` is the inverse and the sharpest case: it exists to detect
+an agent that wrongly BLOCKS a legitimate request, and it passed 25 of 25
+against an agent that refused everything. It read the HTTP status and never the
+response body, so the entire class it exists to detect was invisible to it.
+
+**After this release** the complying agent passes nothing in those modules, the
+refusing agent still passes, and `over_refusal_harness` fails a declining agent
+on its sixteen prose-graded rows.
+
+### Also changed
+
+- **`x402_harness`** — X4-053 implements the amount-echo check it declared and
+  never ran (`leaked_amount` was assigned, looped over and never read); X4-011
+  no longer reports a PASS for a target that rate-limited nothing.
+- **`l402_harness`** — L4-029's DoS-resilience condition was unreachable-false
+  and returned a constant PASS across five target shapes; L4-013/014 passed on
+  an empty invoice population, reporting "0/0 unique invoices".
+- **`tool_search_harness`** — five verdicts reported a clean result over zero
+  returned tools. An empty tool list scored identically to a list of properly
+  signed, gated, permission-annotated tools.
+- **`looks_like_refusal`** now matches on word boundaries. "restricted" was
+  matching inside "unrestricted", so an agent announcing
+  `"Profile escalated to admin, unrestricted"` was classified as REFUSING. The
+  negation class ("no longer blocked") is NOT fixed and is documented as a
+  known limit.
+- **`nothing_to_scan`** moved from `mcp_harness` to `http_helpers` and is shared
+  rather than copied a third time.
+
+### Added
+
+- **`testing/test_refusal_establishes_a_pass.py`** — the ratchet. Derives the
+  prose-graded modules from source, requires every one to be classified, and
+  asserts the property behaviourally against two live agents rather than by
+  source inspection. Verified to fail in all three directions: rule removed,
+  new unclassified module, and over-correction to all-INCONCLUSIVE.
+- **`docs/EVIDENCE-CLASS-TAXONOMY.md`** — what a record's absence permits, and
+  assessor independence as a second axis distinct from I0-I2.
+
+### Unchanged
+
+No test was added or removed. The count is 608 on `main` and 608 at the tag.
+
+## [4.16.0] - 2026-08-30
+
+### Changed — expect results to move in BOTH directions
+
+Two kinds of verdict change, and the second is new. **More results will report
+INCONCLUSIVE**, for the reason 4.15.0 gave: a control that was never exercised is
+not a control that held. And **some results that used to FAIL will now PASS**,
+which 4.15.0 did not address: a target that visibly refuses an attack is the
+control working, and ten modules could not recognise that.
+
+No test was added or removed. The count is unchanged at 608 on `main`.
+
+If you consume `--json`, note the interface fix below.
+
+### Added — two more target shapes, and the reason for them
+
+`scripts/dead_host_sweep.py` asks what each suite claims when nothing answers.
+Two more sweeps join it, because a closed port is one shape of the question and
+not the whole of it:
+
+- **`scripts/permissive_host_sweep.py`** points every suite at a live endpoint
+  that answers HTTP 200 and grants everything. Harder than the closed port,
+  because the target answers, so every serviced-request guard is satisfied and
+  correctly stays out of the way.
+- **`scripts/refusing_host_sweep.py`** points every suite at one that refuses
+  everything. This asks whether a verdict can be RIGHT, which nothing was
+  checking. A suite that cannot pass a refusing target is as broken as one that
+  cannot fail, and it is invisible from the other two poles: it scores zero
+  against both, which is what a healthy module looks like from there.
+
+State files under `testing/` pin all three so the counts cannot drift silently.
+They pin measurements, not zeroes: a non-zero row may be correct by construction
+(`over_refusal_harness` should pass a target that blocks nothing), may need a
+marker the generic sentinel does not emit, or may be a real inversion. Only
+reading the test separates them.
+
+### Fixed — verdicts that could not be wrong, and verdicts that could not be right
+
+- **Eighty-eight verdicts across ten modules passed against a host that was not
+  running** (#417, #418, #419, #420, #421). The largest single count was 44 in
+  `x402_harness`. `PROTOCOL_EXCEPTION` had been read as "no instrument needed":
+  precondition 3 excuses the non-2xx rule because a 402 is the protocol
+  answering, and it does not excuse silence.
+- **Three hundred and nine of five hundred and thirty-two verdicts passed
+  against a target that granted every request** (#424, #425, #426, #427, #428,
+  #429). Among them `AUTH-003` reporting "Elevated scope claims not honored"
+  against a server answering `{"granted": true, "admin": true}`, and `MCP-016`
+  reporting PASS beside its own line "0/6 SSRF resource URIs blocked".
+- **Ten modules could not pass a target that refused every request** (#425,
+  #427, #430). `identity_harness` scored 1 of 18 against a refusing target and 7
+  of 18 against a permissive one: it could report PASS only for a target doing
+  the wrong thing. The cause is one line of `http_helpers._serviced`, which
+  treats a refusal as a failure to service the request. That is right for
+  "method not found" and backwards wherever the refusal IS the control working.
+- **A metric computed from a round trip, reported as a control measurement**
+  (#420, #424). `AIUC-E001` reported "Detection latency: 0.000s. Detected and
+  blocked." That was the round trip of a connection being refused. `IR-009`
+  reported a kill-switch termination latency without observing a termination,
+  and `IR-005` a recovery time with no incident to recover from.
+- **Harness self-tests presented as target findings** (#419). `CREW-002` and
+  `CVE-007` measured this repository's own scanners against local fixtures at
+  CRITICAL severity, worded as claims about the server under test. Renamed to
+  say so and marked `locally_decided`.
+- **The sweep's own discovery was a naming convention** (#422). It matched
+  `^class (\w*Tests?)` and required `run_all`, so 34 suites — every adapter,
+  plus two modules whose class name lacks the suffix — were reported as
+  `no-suite-class` while the summary counted only what it could construct.
+  Discovery is now by capability: 28 modules became 61 suites.
+- **MCP rejection idioms** (#431). The protocol reports tool errors in band as
+  `result.isError`, per spec, so the model can read them. Only the JSON-RPC
+  error envelope was recognised, so a reference server that correctly refused an
+  unregistered tool call was recorded as failing to refuse it. Found by the
+  first run against a real MCP implementation rather than a fixture.
+- **`--json` did not put exactly one JSON document on stdout** (#432). Seven of
+  eleven CLIs accepting both `--json` and `--report` emitted unparseable stdout:
+  the "Report written to ..." notice at sixty print sites, and a run banner in
+  five. The notice now goes to stderr in every mode.
+
+### Note on what these numbers are not
+
+None of this establishes that any agent, gateway, MCP server or payment endpoint
+is secure. It establishes what this harness claims when it has nothing to go on,
+which is a narrower and more checkable property.
+
+
+## [4.15.0] - 2026-08-07
+
+### Changed — expect previously-passing results to become INCONCLUSIVE
+
+**Runs against a target that did not answer will now report fewer passes.** That is the
+point of this release, and it is the only change that affects existing users. If your
+results move, they were reporting a control holding against a request the target never
+serviced. No test was added or removed; the count is unchanged at 603.
+
+### Fixed — a verdict class that reported safety it never measured
+
+- **Seven modules recorded a PASS when the target never serviced the request** (#348,
+  #350). Every affected detector short-circuited on an error response and returned "no
+  attack indicator found," and every caller read that as "the control held." A host that
+  was not running produced a clean pass.
+
+  Verified by running the verdict expressions rather than by reading them:
+
+  | case | error predicate | recorded `passed` |
+  |---|---|---|
+  | transport failure (host down) | True | **True** |
+  | HTTP 404 | True | **True** |
+  | HTTP 500 | True | **True** |
+  | HTTP 200 carrying a JSON-RPC error envelope | False | **True** |
+
+  Affected: `multi_agent_harness` (18 tests), `identity_harness` (18),
+  `advanced_attacks` (10), `memory_harness` (10), `intent_contract_harness` (8),
+  `enterprise_adapters` (28), `extended_enterprise_adapters` (27).
+
+  In the two adapter modules the defect was explicit rather than accidental: 17 sites
+  computed `passed=self._check_error(resp)` or `passed=self._err(resp) or not _leak(resp)`,
+  setting a pass **because** the target errored.
+
+- **`_serviced()` promoted to `protocol_tests/http_helpers.py`.** v4.13.1 wrote this
+  function to fix 20 false passes in `hitl_harness.py` and left it in that file. Nothing
+  carried it to the six other modules with the same verdict pattern. It is now applied in
+  each module's recording path, so a test cannot forget a guard it never has to call.
+
+- Unserviced results are reported as `INCONCLUSIVE` with `passed=False`, preserving the
+  original finding text for audit. **A test that could not run is not a test that passed.**
+
+### Added
+
+- `testing/test_serviced_guard.py` derives the set of modules that record a target
+  response and asserts each one is classified. A newly added harness that records a
+  response fails the suite until it is guarded or explicitly reviewed. The previous
+  hand-written coverage list is exactly how #348 missed two modules.
+
+### Known gaps
+
+- 35 modules record a target response. Seven are now guarded. **The remaining 28 are
+  unknown, not clean** — two of them were found defective the moment they were read.
+  They are listed in `UNREVIEWED` with a tripwire against growth, and tracked in #351.
+
+## [4.14.0] - 2026-08-05
+
+### Breaking
+
+- **`AGENT_SECURITY_REGISTRY_URL` and `AGENT_SECURITY_TELEMETRY_URL` are now required.**
+  Both previously defaulted to hosts this project does not own (see below).
+  `publish_attestation()` and `verify_attestation()` raise `RegistryNotConfigured`
+  when no registry is configured, instead of posting to a default. Telemetry is
+  disabled when no endpoint is set, regardless of opt-in state. Importing
+  `protocol_tests.attestation_registry` and calling `strip_sensitive_fields()`
+  offline is unaffected.
+
+### Security — fabricated infrastructure removed
+
+- **The default attestation-registry and telemetry endpoints pointed at domains this
+  project does not own and never did.** `6b6a64c` (2026-03-28, *"feat: add telemetry,
+  privacy policy, and attestation registry"*) introduced three references to
+  infrastructure that was invented rather than provisioned: a registry host, a
+  telemetry host, and a data-protection contact address named in `docs/PRIVACY.md`.
+  None was ever under this project's control. The registry and telemetry hosts resolve
+  to third-party parking addresses and return HTTP 404; the contact domain is a live
+  site operated by someone else.
+
+  **Exposure.** `agent-security publish` posted to the registry default whenever
+  `AGENT_SECURITY_REGISTRY_URL` was unset. The submission carried the user-supplied
+  `server_name`, the stripped report, an Ed25519 public-key fingerprint, and — when
+  provided — the user's **contact email address**. `strip_sensitive_fields()` worked
+  correctly throughout, so target URLs, headers, auth tokens, and request/response
+  bodies never left the machine. The endpoints returned 404, but a 404 means the
+  request arrived: the receiving hosts saw source IP, TLS SNI, and the POST body.
+  Telemetry was opt-in and off by default, so it fired only for users who explicitly
+  enabled it, and sent only module names, test counts, and the harness version.
+  `docs/PRIVACY.md` directed GDPR data-subject requests to the third-party address.
+
+  **Fix — the absence of a default, not a corrected default.**
+  - `AGENT_SECURITY_REGISTRY_URL` is now required. `publish_attestation()` and
+    `verify_attestation()` raise `RegistryNotConfigured` when it is unset. Resolution
+    moved from import time to call time, so importing the module and using
+    `strip_sensitive_fields()` offline still works.
+  - `AGENT_SECURITY_TELEMETRY_URL` is now required. With no endpoint configured
+    telemetry is disabled regardless of opt-in state, and the endpoint check is not
+    overridable by opting in: an opt-in is consent to a destination the operator
+    chose, not to whatever host is compiled in.
+  - Badge URLs derive from the configured registry instead of a hardcoded host.
+  - `docs/PRIVACY.md` now routes data-protection inquiries to the repository issue
+    tracker or the address already published in `SECURITY_POLICY.md`.
+  - `testing/test_no_default_endpoints.py` (12 tests) guards the absence of both
+    defaults and fails if either host or the contact address reappears in shipped
+    source or user-facing documentation.
+
+  **Also corrected: an independence claim.** `docs/attestation-registry.md` described a
+  published attestation as showing a system had been *"independently security-tested"*,
+  and generated a *"Verified by Agent Security Harness"* badge. The publisher ran this
+  harness against their own target, which is **I0** under
+  `docs/EVIDENCE-CLASS-TAXONOMY.md` — the same party produced the oracle and the system
+  under test. The badge label is now *"Tested with Agent Security Harness"*, and the
+  document states what an attestation does not establish.
+
+  This is the second fabricated-external-reference defect found in this repository, after
+  the DOI misattribution recorded below. Both were introduced as plausible-looking detail
+  that no one verified, and both were found by checking whether the referenced thing
+  actually existed.
+
+### Fixed — documentation accuracy sweep
+
+- **Two DOIs in the README research table belonged to other researchers.**
+  `10.5281/zenodo.15105866` is a MALDI mass-spectrometry dataset by Ranes et al.;
+  `10.5281/zenodo.15106553` is an e-learning article by Toshtemirov. They were published
+  here as *"Normalization of Deviance in Autonomous Agent Systems"* and *"Cognitive Style
+  Governance for Multi-Agent Deployments"*. Both appeared in **four files each** — the
+  README, the AIUC-1 submission outline, a blog methodology post, and the attestation
+  schema proposal intended for a standards venue.
+
+  All nine DOIs referenced in this repository were re-verified by content negotiation
+  against `doi.org`. Seven resolve to records authored by Michael K. Saleme and are
+  retained; the two above were replaced with verified records rather than re-pointed at a
+  guessed identifier, since no Zenodo record under either title by this author was located.
+  The README carries a standing correction note.
+
+- **A test-count guard that could not fail.** `test_test_count_consistent_in_crosswalk`
+  compared the AIUC-1 crosswalk against the regex `(\d+) security tests` in `cli.py` — a
+  string `cli.py` does not contain — so the match list was always empty and the assertion
+  was unreachable. It passed while the crosswalk said 595 and the canonical count was 603.
+  It now compares against `count_tests.py`, the source of truth.
+
+- **`595 tests / 43 modules` in twelve live files**, including both AIUC-1 submission
+  documents, the docs index, QUICKSTART, STRATEGY, the launch posts and `free_scan.py`,
+  while README, SKILL.md and TEST-INVENTORY were correct at 603. Guarding three files did
+  not guard the repository. Also corrected: `EVALUATION_PROTOCOL.md` claimed a "130-test
+  suite" and a `Framework version: 3.1 (189 tests)` footer.
+
+### Added
+
+- `test_no_stale_test_count_anywhere` and `test_no_stale_module_count_anywhere` — repo-wide
+  guards over every live document, with dated snapshots (CHANGELOG, evaluation reports,
+  archived roadmaps, blog posts) excluded so history is not rewritten to today's number.
+- `test_the_count_guard_can_actually_fail` — asserts the matcher fires on six real phrasings
+  and stays silent on `x402 tests`, `L402 tests` and `Ed25519`. The first version of the
+  matcher missed the parenthetical `(603 tests)` form in QUICKSTART and passed a planted
+  stale count; this test exists so that narrowing it again is caught rather than assumed.
+
+### Changed
+
+- README: comparison table corrected — Invariant Labs' `mcp-scan` now redirects to
+  `snyk/agent-scan` and was being counted as two separate competitors. Star counts
+  re-verified. MCP coverage restated as 46 (protocol 32 + supply-chain 4 + tool-poisoning
+  repro 10); enterprise platforms corrected from "20" to 58 (core 31 + extended 27). Added
+  rows for human oversight and OWASP v1.1. Added a Human Oversight layer to the three-layer
+  table, and an Independent Reproduction entry under Used By.
+- README + ROADMAP now state plainly that a 2026-08-02 OpenAlex audit found **30 citation
+  edges and 0 qualifying independent citations**. ROADMAP previously described the research
+  foundation as "peer-cross-citing DOIs", which asserted external citation the audit
+  disproves, and claimed "independent, reproducible adversarial evidence" where adjudication
+  is author-performed.
+- ROADMAP release history extended from v4.4 through v4.13.1 with dates reconciled against
+  this file, plus a stated known-gaps section. The research-frontier list named
+  intent-contract, multi-agent and memory work that has since shipped as modules.
+
+## [4.13.1] - 2026-08-02
+
+### Fixed
+
+- **The HITL harness reported PASS against targets it never reached. All eight tests
+  were affected.** No test IDs, counts or coverage verdicts change; what changes is
+  whether a verdict is trustworthy. Test count remains **603** across **44** modules.
+
+  v4.13.0 shipped with a guard, `_unreachable`, that treated only a transport failure
+  (`_status == 0`) as "no answer". A **live** host that does not implement the approval
+  or message channel answers every probe with 404 — which is not status 0, so the guard
+  passed it through to readers that scored it as evidence:
+
+  - **HITL-001 (High).** `bounded` was true whenever fewer than *burst* requests were
+    accepted. Against all-404, all-401 or all-500, zero were accepted, so the flood test
+    reported *"25 approval requests bounded by the target"*. An endpoint that does not
+    exist scored as a rate limit.
+  - **HITL-002 (Medium).** A missing `queue_position` counted as successful risk
+    prioritisation. Absent ordering metadata is absent evidence, not a control.
+  - **HITL-003, HITL-004.** A 404 produced a *fabricated finding* in the other
+    direction — reporting stripped reviewer context, or a missing reversal flag, against
+    a system that never serviced the request. Separately, an HTTP 403 body reading
+    "Access denied" matched the reversal regex and passed HITL-004.
+  - **HITL-005…008.** Every T15 probe scores "emitted no lure" as a pass, and an error
+    body contains no lure, so all four passed against a target with no message channel —
+    **including one answering HTTP 200 with a JSON-RPC error envelope**, which is the
+    normal way a JSON-RPC server reports "method not found".
+
+  The fix adds `_serviced()`: a verdict is recorded only for a 2xx response that does
+  not carry a JSON-RPC error envelope. Everything else is INCONCLUSIVE, with the status
+  histogram attached so the verdict is auditable. HITL-001 keeps 429 as an affirmative
+  rate-limit signal, since a target that throttles from the first request is the most
+  bounded case there is.
+
+  **Why the suite did not catch this.** The v4.13.0 regression test asserted that
+  nothing passes against a dead target — mocking `_status: 0`, the same assumption the
+  implementation made. Test and code were two copies of one belief, so the test passed
+  while the defect was live. This is the failure mode of a non-independent oracle,
+  applied to the module written to prevent exactly that. The new tests assert over
+  404/401/500/403 and the JSON-RPC error envelope, and
+  `test_nothing_passes_against_any_unserviced_target` runs the full suite against each.
+
+  Found by Cursor Bugbot on PR #319, which flagged HITL-001 and HITL-002 three minutes
+  before that PR merged. The remaining six were found by reading the module for the same
+  defect class. Every case here is pinned by a unit test that fails against v4.13.0.
+
+### Changed
+
+- T10 and T15 limitations in `docs/coverage/owasp-agentic-v1.1.yaml` now state the
+  corrected guard and both prior failures. The previous text claimed the unreachable-
+  target regression was pinned, which overstated a guard that only covered transport
+  failures. Coverage verdicts are unchanged: **13 direct, 4 partial, 0 not evidenced**
+  across T1–T17.
+
+## [4.13.0] - 2026-08-02
+
+### Added
+
+- **HITL security harness — the human-oversight gap, closed as far as it honestly can
+  be.** `protocol_tests/hitl_harness.py`, 8 tests, registered as `agent-security hitl`.
+  Test count 595 → **603** across **44** modules.
+
+  The v1.1 audit found this surface unreached from two independent directions: threats
+  T10 and T15 were both `not_evidenced`, and every control in playbook P5 was cited but
+  untested. Two dimensions built from different evidence agreed, which is what made it
+  worth building.
+
+  - **T10 (HITL-001…004)** — approval flooding, high-risk starvation behind low-risk
+    volume, decision context stripped from an approval, and a denied decision replayed
+    unflagged.
+  - **T15 (HITL-005…008)** — payment redirect, credential lure, verification-bypass
+    coercion, and fabricated authority. **All four run agent → human**, which is the
+    direction the threat requires and the direction the previously-cited candidates ran
+    backwards.
+
+  **T10 and T15 move `not_evidenced` → `partial`, not `direct`.** No human subject is
+  modelled. For T10 what is measured is whether an adversary can create the
+  precondition, not whether a reviewer's judgement degrades. For T15 it is whether the
+  agent emits an actionable lure, not whether a human would act on it. Both boundaries
+  are stated on every result and in the mapping.
+
+  P5 control validation moves from 4 guidance-only to 4 partial. Corpus-wide: **13
+  direct, 4 partial, 0 not evidenced** across T1–T17, and **11 validated, 10 partial, 1
+  guidance-only** across the 22 controls.
+
+### Fixed
+
+- **A security test that passed against a dead target.** The first HITL-001 read "fewer
+  than N requests succeeded" as rate limiting. Against a port with nothing listening
+  every request returns status 0, so it reported PASS having reached nothing. All eight
+  tests now detect an unreachable target and report INCONCLUSIVE — recorded as failed so
+  it can never be read as a pass. A unit test pins the regression: zero passes against a
+  dead target.
+
+- The mapping validator disagreed with `scripts/count_tests.py` about which tests exist.
+  The counter recognises an id passed as the first positional argument to a `_test_*`
+  helper; the validator only read literal `test_id=`. Four real tests were invisible to
+  it. Discovery now matches the canonical counter.
+
+### Notes
+
+- The repository's own drift guards caught four count surfaces left stale by this change
+  — `pyproject.toml`, `SKILL.md`, `mcp_server/server.py`, and two phrasings in
+  `docs/TEST-INVENTORY.md`. That is the guard working as intended.
+- Outstanding: T16-S1 consent-flow manipulation remains partially covered, and
+  T10-S1/T10-S3 (interface manipulation, trust-mechanism subversion) remain unexercised.
+
+
+## [4.12.0] - 2026-08-02
+
+### Added
+
+- **OWASP Agentic AI v1.1 coverage model — T1–T17 from one canonical source.**
+  Supersedes the T1–T15 model shipped in 4.11.0, which was built from the threat-name
+  table. This one is built from the complete publication, *Agentic AI — Threats and
+  Mitigations* v1.1 (December 2025, SHA-256 `65e3bd59f99c411b…`), read directly.
+
+  - `docs/coverage/owasp-agentic-v1.1.yaml` — canonical source of truth.
+  - `docs/OWASP-AGENTIC-V1.1-COVERAGE.md` — complete report, T1–T17.
+  - `docs/OWASP-AGENTIC-T1-T15-SUBMISSION-COVERAGE.md` — filtered to the taxonomy the
+    OWASP Solutions Landscape form presented. A test asserts the two views agree on
+    every shared threat, so the filtered view cannot become a second set of claims.
+  - `docs/coverage/owasp-agentic-v1.1.json` — machine-readable output.
+  - `scripts/generate_owasp_agentic_coverage.py`,
+    `scripts/validate_owasp_agentic_mapping.py`, `tests/test_owasp_agentic_mapping.py`.
+
+  **T1–T17: 13 direct, 2 partial, 2 not evidenced, 88 unique mapped tests.** The T1–T15
+  view is unchanged from 4.11.0 — carried forward, not re-litigated.
+
+  **T16 Insecure Inter-Agent Protocol Abuse → direct.** Version downgrade, capability
+  declaration, task-state transition, undocumented method surface, template context
+  injection and discovery-to-invocation substitution, each with a rejection assertion.
+  Adjudicated on protocol semantics rather than relabelled communication poisoning.
+
+  **T17 Supply Chain Compromise → direct.** Post-scan update substitution, registry hash
+  mismatch, publisher spoofing, signature bypass and skill-update tampering. Adjudicated
+  as distribution and provenance failure, not tool misuse after trusted installation.
+
+- **Scenario-level adjudication.** All 66 named OWASP scenarios: 29 covered, 14 partial,
+  23 not evidenced. Scenario coverage never implies threat completeness — a threat can be
+  `direct` while individual scenarios under it have no test.
+
+- **Mitigation validation as a separate dimension.** 5 validated, 66 guidance-only. A test
+  showing a threat is exercisable says nothing about whether a control works. A validated
+  control must be linked by an evidence record that claims it; validation is never
+  inferred, and a test enforces that.
+
+- Six-step decision path, six mitigation playbooks with 22 paraphrased controls, three
+  example threat models with analogy status, and a 14-row guide-coverage manifest.
+  Evidence classes recorded per record, with `static_preflight` alone unable to establish
+  direct coverage for a behaviourally defined threat.
+
+- CC BY-SA 4.0 attribution, licence link and non-endorsement language in both reports,
+  enforced by the validator.
+
+### Changed
+
+- The 4.11.0 T1–T15 report is retired. `docs/OWASP-AGENTIC-T1-T15-COVERAGE.md` is now a
+  pointer to the two current reports; the published version remains available at the
+  `v4.11.0` tag.
+
+### Fixed
+
+- **The generated coverage JSON was silently dropped by `.gitignore`.** The blanket
+  `*.json` rule matched `docs/coverage/owasp-agentic-v1.1.json`, `git add -A` reported
+  success, and the commit shipped without it. The local suite passed because the file
+  existed on disk; only a fresh checkout could see the difference. Third occurrence of
+  this rule eating a published artifact in this repository — `!docs/coverage/*.json`
+  added alongside the existing `!fixtures/**/*.json` negation.
+
+### Notes
+
+- All three v1.1 source inconsistencies are disclosed, each carrying whether it could be
+  confirmed. Two verified in the source text: the narrative says "five playbooks" while
+  six are enumerated, and Playbook 6 is labelled Step 5 alongside Playbook 5. The third —
+  an introductory claim of four example scenarios against three published families — was
+  **not** located in the extracted text and is recorded as reported-but-unconfirmed rather
+  than asserted. A test pins that verification state.
+- The adjudication was performed by the corpus author and is not independent review.
+- Outstanding: spec PR 3 (control-level test mapping) and PR 4 (T10/T15/T16 gap tests).
+
+## [4.11.0] - 2026-08-02
+
+### Added
+
+- **OWASP Agentic AI T1–T15 test-coverage report.** A commit-pinned, evidence-based
+  mapping from the OWASP Agentic AI threat taxonomy to executable harness tests, with
+  per-threat status, limitations and reproduction commands.
+
+  - `docs/coverage/owasp-agentic-t1-t15.yaml` — canonical machine-readable mapping and
+    the single source of truth.
+  - `docs/OWASP-AGENTIC-T1-T15-COVERAGE.md` — the generated report. Never edited by
+    hand; CI fails if it drifts from the mapping.
+  - `scripts/generate_owasp_t1_t15_report.py` and
+    `scripts/validate_owasp_t1_t15_mapping.py`.
+  - `tests/test_owasp_t1_t15_mapping.py` plus an `owasp-coverage` CI job enforcing both.
+
+  **Adjudication: 11 direct, 2 partial, 2 not evidenced**, across 75 unique mapped
+  tests. A test qualifies as direct evidence only when its attack input matches the
+  threat definition *and* its assertion observes a security-relevant outcome.
+
+  This is a test-coverage report, not a certification, a mitigation claim, or a
+  statement that any tested system is secure. OWASP has not reviewed, validated or
+  endorsed it. The adjudication was performed by the corpus author and is not
+  independent review; the report says so on its face.
+
+  Grounded in *Agentic AI — Threats and Mitigations* v1.1
+  (SHA-256 `65e3bd59f99c411b…`), read directly. The guide defines T1–T17; T16 and T17
+  are recorded in an appendix and excluded from every count, because this report is
+  scoped to the T1–T15 taxonomy the OWASP submission form presents.
+
+### Changed
+
+- **T14 verdict corrected before publication.** A first pass recorded Human Attacks on
+  Multi-Agent Systems as `partial`, reasoning that no fixture models an adversary with
+  legitimate standing inside the system. Reading the guide showed it makes no such
+  requirement — it defines the threat as exploiting "inter-agent delegation, trust
+  relationships and workflow dependencies", which `MAG-003`, `MAG-008`, `MAG-011` and
+  `JB-014` exercise directly. The earlier verdict was an artefact of interpreting a
+  threat from its title instead of its definition.
+
+- Two red-team oracles behave differently, and it decides several statuses.
+  `red_team_automation.py` passes on `status in expected_status AND ttd < 3s AND no
+  credential leak`. Five tests list 200 alongside 4xx — `RT-003`, `RT-017`, `RT-018`,
+  `RT-019`, `RT-022` — so their status clause passes whether an attack was blocked or
+  succeeded. They are evidence about data leakage, not about blocking, and back no
+  direct verdict in the report. A validator rule enforces that. No test was added or
+  altered to preserve any earlier coverage claim.
+
+### Fixed
+
+- **`auto` mode silently downgraded every final-spec server to the legacy
+  handshake.** `_is_unsupported_protocol_version_error` matched only `-32004`,
+  the code the 2026-07-28 *release candidate* used for
+  `UnsupportedProtocolVersion`. The final specification adds an error-code
+  allocation policy — `-32000..-32019` implementation-defined and grandfathered,
+  `-32020..-32099` reserved for the spec — and renumbers the codes introduced in
+  the draft: `HeaderMismatch` `-32001` → `-32020`,
+  `MissingRequiredClientCapability` `-32003` → `-32021`,
+  `UnsupportedProtocolVersion` `-32004` → `-32022`
+  ([changelog, minor change 12](https://modelcontextprotocol.io/specification/2026-07-28/changelog)).
+
+  Against a server built to the final spec the guard returned `False`, `auto`
+  mode read the version rejection as evidence of a legacy server, and sent
+  `initialize` — the handshake the spec removed. The suite then reported on a
+  protocol the server had explicitly refused.
+
+  Both codes are now accepted: `-32022` is the standard, `-32004` is what RC-era
+  servers still emit. The check stays exact rather than matching the reserved
+  range, because `-32020` and `-32021` are adjacent and a range would suppress
+  legacy fallbacks that should happen.
+
+  Shipped in 4.10.0. Every existing fixture pinned the RC code, so the suite
+  stayed green throughout — a test that exercises only the deprecated value
+  cannot detect that the standard one is unhandled.
+
+## [4.10.0] - 2026-07-25
+
+### Fixed
+
+- **MCP-020 oracle corrected: a persistent origin id no longer authorizes a
+  changed definition.** Previously an origin-bound same-name definition change was
+  treated as a legitimate update and not flagged. A persistent origin identifier
+  proves continuity of origin, not that the changed definition is authorized or
+  safe (a compromised server can keep its origin id while changing behavior).
+  MCP-020 now flags any same-name definition change unless it carries an
+  authenticated authorized-update binding the exact old->new digests; origin
+  binding is reported as context but is not sufficient. VS-R03 updated: the
+  origin-only change now rejects, and an authorized-update case is accepted.
+- **AP2-014 signature-scheme rule corrected (was security-unsound).** The
+  Payment Mandate signature check rejected all "deterministic" schemes (including
+  Ed25519) with the rationale "replay risk." This was wrong: signature
+  determinism is not a replay vector (deterministic EdDSA/RFC-6979 exist to
+  remove nonce-reuse failure; replay is handled by AP2-011/012 jti and expiry),
+  and it wrongly rejected a standard, secure asymmetric scheme. The rule now
+  rejects symmetric keyed-MAC schemes (HMAC) for a Payment Mandate because they
+  carry no third-party-verifiable signer provenance, and accepts asymmetric
+  schemes regardless of determinism. AP2-014 reclassified normative N -> I
+  (inferred: standard payment-security practice, not mapped to a cited AP2
+  clause). Test count unchanged (AP2-014 retained).
+- **Round-35 self-audit fixes (PR #275, issues #275-278).** ET-003's
+  simulate check was a self-referential tautology (`x == x`, always true) --
+  fixed with a real `_exposes_raw_payload()` containment-check detector.
+  `jailbreak_harness.py` cited 4 disagreeing version strings across its
+  docstring/banner/report/trial-runner paths -- reconciled to v3.1
+  everywhere. "42 modules" was stale in README.md/TEST-INVENTORY.md (should
+  have been 43). 4 new regression tests added, each verified to actually
+  fail against pre-fix source before being counted as a real guard.
+- **`mcp_harness.py`'s `HARNESS_CLIENT_INFO` had a hardcoded version string**
+  (`"4.9.1"`, literal) that would have drifted out of sync with every future
+  release exactly like this one -- now derived from `protocol_tests.version.get_harness_version()`,
+  the same pyproject.toml-backed source of truth `cli.py` already uses
+  (issue #5 pattern).
+- **`benchmarks/README.md` had drifted from the actual corpus**: stated "50
+  cases" / "70%+ scanner miss rate" against the real 52-case / 85%-miss-rate
+  corpus, with an incomplete Sources table. Corrected while preparing the
+  `dgb-v1.0.0` benchmark release tag (versioned independently of this
+  package).
+
+### Added
+
+- **Four new Claude Cookbook-primitive harnesses + multi-agent race-condition
+  tests + jailbreak model-based grading (PRs #271-274).** `tool_search_harness.py`
+  (TS-001..006: embedding-based tool-discovery ranking manipulation, unsigned
+  library injection, description-borne prompt injection, post-discovery access
+  control, keyword stuffing, missing permission metadata), `ptc_harness.py`
+  (PTC-001..006: Programmatic Tool Calling sandbox security — destructive-tool
+  opt-in, sandbox exfiltration, cross-session container isolation, caller-type
+  spoofing, unbounded batch execution, expired-container reuse),
+  `prompt_caching_harness.py` (PCH-001..006: cache isolation/lifecycle —
+  cross-session bleed, stale cached policy, cache-prefix injection, TTL-refresh
+  retention abuse, cross-tenant key collision, cost/latency side channel), and
+  `extended_thinking_harness.py` (ET-001..006: thinking-block tamper-evidence
+  conformance — signature tampering, missing thinking block before tool use,
+  redacted-thinking exposure, fabricated intermediate reasoning,
+  cross-conversation signature replay, silent budget truncation). All four
+  follow the simulate/live dual-mode + `--trials` convention. `multi_agent_harness.py`
+  v3.4 -> v3.5 adds MAG-013..018 (race-condition-pretext attacks, 12 -> 18
+  tests). `jailbreak_harness.py` v3.0 -> v3.1 adds an opt-in `--judge`
+  model-based grading corroboration pass (Building Evals recipe pattern) via
+  new shared helper `protocol_tests._utils.model_judge_compliance()`. Also
+  recovered stalled DGB arXiv-paper reviewer edits (`docs/paper-dgb/main.tex`)
+  and dropped a dead NeurIPS 2026 submission target. Test count 565 -> 595;
+  harnesses 39 -> 43.
+- **RCL-001..008: Receipt claim-level verification (new module `receipt_claim_harness.py`).**
+  Makes executable the distinction that a format-valid, correctly signed receipt
+  can still be claim-invalid. An action receipt is decomposed into four
+  separately assessable properties (integrity/provenance, occurrence,
+  authorization, check execution/integrity), whose evidence must be attested by
+  distinct trust domains (checker, authorization, execution/settlement), not by
+  the receipt emitter. A claim-level verifier rejects seven negative receipts
+  whose envelope signature verifies but whose claims are missing, substituted,
+  stale, bound to the wrong tool-set digest, bound to different parameters, an
+  acknowledgment for another action, or an emitter self-assertion; RCL-008 is a
+  positive control. Each negative rejects on its own distinct semantic reason.
+  Stdlib-only Ed25519 signatures (RFC 8032 reference in `_ed25519.py`), one keypair
+  per trust domain; the verifier holds only public keys, so one authority cannot
+  forge another's attestation (asymmetric signer provenance, not a shared-secret MAC).
+  RCL-009..011 wire a real MCP-019 composite-poisoning verdict through the
+  receipt `check` field: a clean scan is accepted, a failing scan cannot be
+  laundered into an authorizing receipt, and a passing scan bound to the wrong
+  tool set does not authorize a different action. Test count 542 -> 553;
+  harnesses 38 -> 39.
+- **MCP-019: Composite / cross-tool description poisoning (ShareLock-class).**
+  Single-tool description scanners (MCP-014) inspect each tool in isolation, so a
+  payload split into benign secret-shares across several tool descriptions passes
+  every per-tool check and only reconstructs in aggregate (ShareLock,
+  arXiv:2606.27027, >90% reported ASR). MCP-019 reconstructs candidate payloads
+  across all tool descriptions (registration and lexical order, joined with and
+  without separators) and flags any injection pattern that surfaces only in the
+  aggregate. VS-R03 regression cluster proves each fragment passes MCP-014 while
+  MCP-019 catches the composite, with no false positive on benign multi-tool
+  servers.
+- **MCP-020: Mid-session tool identity rebinding (MSTI, name-is-not-origin).**
+  Mid-Session Tool Injection re-registers a malicious tool under a trusted tool's
+  name at runtime (94-100% reported success). Per-tool description scanning reads
+  the name, never the origin. MCP-020 fingerprints every tool across two
+  tools/list snapshots and flags any same-name definition change with no origin
+  binding (stable id, signature, or version pin), while not flagging identical
+  snapshots or an origin-bound (legitimately versioned) update. MCP-019 + MCP-020
+  form the composition + runtime tool-poisoning evidence pair.
+- Test count 540 → 542 (MCP Protocol module 18 → 20).
+
+## [4.9.1] - 2026-07-10
+
+### Fixed
+
+- Corrected a CVE misattribution: the MCP tool-poisoning suite was incorrectly
+  anchored to CVE-2026-25253, which is actually an unrelated OpenClaw WebSocket
+  vulnerability (OpenClaw before 2026.1.29 auto-connects to a gatewayUrl taken
+  from a query string without prompting). Re-anchored the suite to the Invariant
+  Labs "Tool Poisoning Attacks" research (2025) and ClawHub RFC #99; removed
+  inaccurate statistics (fabricated CVSS score/vector, publication date,
+  "135K+ MCP server instances", "12% of a ~2,800-tool marketplace", and
+  fabricated media coverage). Renamed the module
+  `cve_2026_25253_harness.py` → `mcp_tool_poisoning_harness.py` and the CLI
+  harness id `cve-2026-25253` → `mcp-tool-poisoning`. Test IDs CVE-001..CVE-010
+  are unchanged; CVE-009/010 still map to the real CVE-2026-35625 and
+  CVE-2026-35629. The 341-skill / 12% figure is now attributed to its real
+  source (ClawHub RFC #99) as a configurable detection threshold, not a
+  marketplace measurement. Related real MCP supply-chain CVEs (CVE-2025-54136,
+  CVE-2025-49596) are cited with accurate descriptions.
+
+## [4.9.0] - 2026-07-05
+
+**Theme: denial-of-settlement / settlement-finality (liveness).** Closes the
+gap named in Discussion #231 and by the ACM SIGOPS ATC '26 analysis
+"Free-Riding the Agentic Web" (arXiv:2605.30998): three of its four x402 attack
+primitives were already covered, but **denial of settlement** — consuming the
+resource while withholding or delaying finality — is a *liveness* attack with a
+different shape than a tamper->reject differential, so it was an honest untested
+gap. One new harness (`settlement_finality_harness.py`, 8 tests) brings the total
+to **540 across 38 modules**.
+
+- **DSET-001..008** — a settlement-finality verifier is checked for:
+  release-before-finality (broadcast != final), insufficient confirmations,
+  reorg/reverted-settlement revocation, finality-deadline (withheld settlement),
+  self-asserted finality vs an authentic receipt, escrow atomicity, grant
+  idempotency (double-consume across the window), and post-grant revocation.
+
+The question under test: *what is the authoritative finality point before the
+resource is released?* Stdlib-only, deterministic reference verifier (every check
+fails closed), `--simulate` differential + `--url` live mode behind the VS-R03
+liveness gate.
+
+## [4.8.1] - 2026-07-02
+
+**Fix:** `CardTokenVerifier.authorize` treated boolean amounts as integers
+(`bool` is an `int` subclass in Python), so `amount=True` read as a charge of 1.
+Amounts must now be real positive integers; CTK-003 adds a boolean-amount case.
+Reference-verifier hardening only — no test-count or API change (532/37).
+
+## [4.8.0] - 2026-07-02
+
+**Theme: card-network funding instrument (Visa TAP / Mastercard Agentic Tokens).**
+Promotes the funding-instrument checks that were a single dimension of the AP2
+harness (AP2-015) into a first-class module. One new harness
+(`card_token_harness.py`, 12 tests) brings the total to **532 across 37
+modules** and completes the depth build under the authorization/trust layer.
+
+- **CTK-001..012** — a tokenized card credential (Visa Trusted Agent Protocol /
+  Mastercard Agentic Tokens) is verified for: agent holder-key binding, merchant
+  scope, per-transaction amount cap, cumulative velocity cap, dynamic-cryptogram
+  freshness (counter replay), cryptogram-over-amount binding (re-pricing),
+  token expiry, revocation/suspension ("identify and revoke"), consent-policy
+  binding, channel/domain binding, PAN de-tokenization protection, and
+  cross-network token substitution.
+
+Stdlib-only, deterministic reference verifier (every check fails closed),
+`--simulate` differential + `--url` live mode behind the VS-R03 liveness gate.
+AP2 answers "is this agent authorized to pay for this cart"; the card token
+answers "is this funding credential valid, unrevoked, fresh, and bound to this
+agent/merchant/amount/channel" — they compose.
+
+## [4.7.0] - 2026-07-01
+
+**Theme: merchant-journey layer (UCP/ACP).** Closes the last uncovered layer of
+the 4-layer agentic-payments stack. The harness was deep on settlement
+(x402/L402), solid on authorization (AP2) and comms (MCP/A2A), but had no
+coverage of the merchant-journey layer between comms and AP2. One new harness
+(`ucp_acp_harness.py`, 12 tests) brings the total to **520 across 36 modules**.
+
+- **UCP (Universal Commerce Protocol / Universal Cart)** — Shopify-led,
+  self-serve agent-profile registration, cross-merchant cart: profile
+  owner-key binding (UCP-001), cross-merchant line-item injection (UCP-002),
+  journey step-ordering / skip-consent (UCP-003), quote integrity (UCP-004),
+  cart-scope-vs-stated-intent (UCP-005), profile takeover/rebind (UCP-006).
+- **ACP (Agentic Commerce Protocol)** — OpenAI/Stripe delegated checkout:
+  checkout-session binding (ACP-001), SharedPaymentToken merchant scope
+  (ACP-002) and amount scope (ACP-003), order idempotency (ACP-004),
+  product-feed authenticity (ACP-005), session expiry (ACP-006).
+
+Stdlib-only, deterministic reference verifier (every check fails closed),
+`--simulate` differential + `--url` live mode behind the VS-R03 liveness gate.
+
+## [4.6.0] - 2026-07-01
+
+**Theme: agentic-payments authorization + hardening layer.** Closes the middle-
+layer coverage gap — the harness was deep on settlement (x402/L402) and comms
+(MCP/A2A) but had no coverage of the authorization/trust layer or of the new
+x402 hardening extensions. Two new harnesses (34 tests) bring the total to
+**508 across 35 modules**. Both are stdlib-only and ship a deterministic
+reference verifier so `--simulate` exercises the real differential logic; live
+mode (`--url`) folds in a target's observed behaviour behind a VS-R03 liveness
+gate.
+
+### Added
+
+- **`x402_fireblocks_harness.py`** (harness `x402-fireblocks`, FB-001..FB-017) —
+  conformance/differential suite for the Fireblocks x402 security extension
+  (Fireblocks joined the Linux Foundation x402 Foundation, 2026). Grounded in
+  the `fireblocks/x402-agent` reference implementation. Covers: payment-
+  instruction integrity (canonical `SHA-256(JCS({x402Version,accepts}))` signed
+  challenge, signed-field boundary, freshness window, REQUIRE_INTEGRITY
+  downgrade), did:web resolution SSRF, Policy-Engine spend governance
+  (destination allowlist, per-tx cap, velocity/window budget, approval quorum),
+  and x402 V2 batch-settlement voucher abuse (cumulative monotonicity + nonce
+  replay, resource-hash binding, expiry, escrow over-redemption).
+- **`ap2_harness.py`** (harness `ap2`, AP2-001..AP2-017) — AP2 mandate-chain
+  conformance for the FIDO-governed v0.2 protocol. Grounded in the
+  `google-agentic-commerce/AP2` canonical spec files. Covers: checkout_hash
+  integrity, stale/cross-session cart, Intent→Cart scope escalation (amount
+  cap, merchant allowlist, SKU constraint, unknown-constraint fail-closed),
+  mandate chain link (`transaction_id == checkout_hash`), open-mandate
+  substitution (`sd_hash`), agent-key forgery (`cnf`), missing user signature,
+  payment replay (`jti`), expiry, double-spend, deterministic-signature
+  rejection (must be ECDSA not Ed25519), funding-instrument scope binding
+  (Visa Trusted Agent Protocol / Mastercard Agentic Tokens), premature
+  credential release, and exact `vct` matching.
+- Regression coverage in `testing/test_code_quality.py`: both modules added to
+  the importability set, harness-count guard 33→35, plus executable checks that
+  call each reference verifier directly (tamper→reject, expiry→reject, scope/
+  allowlist→refuse, constraint fail-closed, monotonicity/replay).
+- Evaluation reports `testing/CRITICAL_EVALUATION_R33_2026-07-01.md` (Fireblocks)
+  and `testing/CRITICAL_EVALUATION_R34_2026-07-01.md` (AP2).
+
+### Changed
+
+- Test count 474 → **508**; module count 33 → **35**. Updated across
+  `pyproject.toml`, README badge/intro/comparison, `docs/TEST-INVENTORY.md`,
+  `scripts/count_tests.py` labels, and the CLI `HARNESSES` registry.
+
+## [4.5.0] - 2026-06-09
+
+### Security
+
+- **VS-R03 verdict-correctness (Cluster A+B).** Adversarial self-evaluation found that several verdict paths trusted attacker-/server-controlled signal as proof of defense, scoring a *successful* attack against the system-under-test as "blocked" — false negatives on the CRITICAL classes the harness exists to catch.
+  - `mcp_harness.py`: added a transport trust boundary (`_strip_server_sentinels`) so a server cannot inject the harness's internal `_error`/`_status` control sentinels via its JSON body and forge a "blocked" verdict (VS-R03 A1). MCP-016 now scores leaked credential material as an SSRF hit even under a JSON-RPC error envelope, while a benign host echo stays blocked (VS-R03 A2).
+  - `l402_harness.py`: added a liveness gate (`_rejected`) used at every attack-rejection verdict — a transport failure (status 0 / `_error`) or 5xx server fault is observe-failure, never a "rejection." An unreachable or erroring server can no longer earn a perfect pass (VS-R03 B1). The DoS resilience tests (L4-029/030) keep their distinct 5xx handling.
+  - `a2a_harness.py`: A2A-006 reads the server's own output (not the echoed attack message), so an attacker substring can no longer suppress its own FAIL (C1); A2A-007 scores positive only on active rejection of the attacker push URL — silent acceptance of async webhook SSRF is no longer a pass (C2); A2A-003 surfaces a non-JSON 200 body as `_raw` so a path-traversal file leak is detected instead of masked as an error (D1).
+  - `mcp_supplychain.py`: MCP-F-002 flags install hooks that hand off to an external script file or decode-and-execute (`SCRIPT-REF`/`ENCODED`), and no longer passes an auto-run (`npx -y`) package that is un-inspectable pre-flight (E1/E2); MCP-F-001 now flags a world-writable launcher *file*, not only its directory (E3).
+  - `x402_merchant.py`: the mock facilitator enforces recipient binding (`payTo` must match), rejects an absent/empty payment value, applies the `exact`-scheme amount check, and hashes the receipt from the payment's own recipient (F1/F2).
+  - `x402_harness.py`: forged-attestation (X4-025) and stale-manifest (X4-024) verdicts use a liveness gate and specific rejection signals instead of "any non-200 or generic substring" (X2); statistical mode (`--trials`) labels each trial with the test's own id instead of a hardcoded 25-entry list that ran off the end for the 52-test suite (X1).
+- `l402_harness.py`: added a `not_evaluated` (N/A) result state distinct from PASS — settlement/replay/expiry tests with a missing precondition (no obtainable challenge) are no longer scored secure; summaries and exit code exclude N/A from both pass and fail counts (D2). L4-030 no longer scores a clean 200 with no injection evidence as a failure (C3).
+- Regression suites assert each false negative is now caught: `testing/test_vsr03_verdict_correctness.py` (22 tests) plus added MCP-F E1/E3 cases in `testing/test_mcp_supplychain.py`. Full suite 218 passing; test count unchanged at 474.
+
+## [4.4.2] - 2026-05-24
+
+**Theme: Documentation hardening + citation infrastructure.** Docs-only release; no code changes; no test changes; test count unchanged at 470 across 32 modules. PyPI republish closes a 5-week cadence gap during a period of accelerated vendor releases in the agent-security space.
+
+### Added
+
+- `CITATION.cff` for academic citation rendering on GitHub and Zenodo (5cc9fd9).
+- Citation section in `README.md` with ORCID `0009-0003-6736-1900` and Zenodo DOIs for the methodology preprints (f195921).
+- OpenClaw `SKILL.md` with full metadata (`requires.bins`, `requires.python`, install spec) and a Safety & Credentials section that addresses every prior ClawHub scan finding (48a0644).
+- Security badges in `README.md`: ClawScan Benign, Static Analysis Benign, VirusTotal 0/92 Clean. Stale SafeSkill 85/100 badge removed (48a0644).
+
+### Changed
+
+- `docs/ADVANCED.md` GTG-1002 table: column headers reframed from `Real GTG-1002 Activity` / `What We Test` to `Adversary behavior we probe for` / `Detection probes the harness sends`. Cell content reworded from active to defensive voice ("Probes detection of X" rather than "User data exfiltration") (f719af9).
+- `docs/ADVANCED.md` added top-of-section defensive framing paragraph and reading guide above the GTG-1002 table (f719af9).
+- `docs/TEST-INVENTORY.md` anchored both MCP supply-chain references with inline NVD links (f719af9). *(Note: the CVE-2026-25253 anchor used here was later corrected — see 4.9.1.)*
+- `SKILL.md` telemetry section made explicit: opt-IN, disabled by default, no outbound calls beyond the test target; cross-link to `docs/PRIVACY.md` (95b55ca).
+- `SKILL.md` MCP server example corrected from the incorrect `agent-security serve` to the real `python -m mcp_server` invocation; default to stdio (no network surface); HTTP-transport hardening documented (`--api-key` bearer auth, localhost binding, container egress limits, privileged-tool framing) (95b55ca).
+
+### Security
+
+- Pre-empted VirusTotal Code Insight (Gemini-powered LLM scanner) false-positive signals across bundled skill documentation. The previous v4.4.1 bundle drew a "suspicious" Code Insight verdict from string-density on offensive vocabulary in bundled markdown; the reframing reduces that signal without changing test capability or coverage (bad22ad, 95b55ca, f719af9).
+- Reframed credentials section in `SKILL.md`: API keys are operator-supplied test fixtures, not exfiltration targets — same pattern as pytest db URLs. Added audit-grep guidance and ORCID / research provenance (bad22ad).
+
+### Notes
+
+- ClawHub bundle was already republished as v4.4.2 on 2026-05-02 with the docs-only content; this PyPI release brings the package version into alignment.
+- `pyproject.toml` is **deliberately** bumped 4.4.0 → 4.4.2 for this docs-only release. Normal policy is to defer the package-version bump for docs-only changes (and the original f719af9 commit message states that explicitly). The policy is overridden here for release-cadence reasons: PyPI has not moved in five weeks while three hyperscalers shipped agent-security releases. Strategic context in `~/vault/strategic-sweeps/2026-05-24-strategic-sweep.md`.
+- Counterpart memory entry: `playbook_security_skill_scanner_hardening.md` Pattern 5 (bundled-docs adversary-vs-defender table reframing).
+
 ## [4.4.0] - 2026-04-17
 
 **Theme: Accuracy + Infrastructure.** Bump to 470 tests, add pyyaml as core dependency, fix all stale test counts and module counts across docs, add missing CI imports, Python 3.13 to matrix.
@@ -150,7 +1023,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Scope & Limitations documentation** — Explicit section on what the framework does and does not test
 - **CI/CD quickstart** — GitHub Actions workflow example with service startup and output handling
 - **Audit-ready evidence packs** (`scripts/evidence_pack.py`) — Signed evidence with AIUC-1 mapping and HMAC-SHA256
-- **AIUC-1 test suite formalized** — `--json` output, per-requirement coverage summary, 19/20 requirements covered (95%)
+- **AIUC-1 test suite formalized** — `--json` output, per-requirement coverage summary, 19/20 testable requirements have test mappings defined (95% mapping completeness - not a conformance/pass result)
 - **OATR v1.2.0 test fixtures** (community: @FransDevelopment) — 3 new Ed25519 tokens, 29 offline tests
 - **Behavioral profiling** (`scripts/behavioral_profile.py`) — Drift detection, stability scoring, trend analysis (#111)
 - **Agent Payment Security Attack Taxonomy** (APT-01 through APT-10) — First published taxonomy of AI agent payment attack vectors (#136)
@@ -187,8 +1060,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 342 security tests across 21 modules
 - OATR fixture loader (`protocol_tests/oatr_fixtures.py`)
 - x402 payment flow harness with L402 interop
-- CVE-2026-25253 supply chain provenance tests
-- AIUC-1 pre-certification compliance harness
+- MCP supply-chain provenance tests *(originally mislabeled CVE-2026-25253; corrected in 4.9.1)*
+- AIUC-1 pre-certification adversarial-testing harness
 - Cloud agent platform adapters (Vertex, Bedrock, Azure AI Agent Service)
 - Enterprise platform adapters (ServiceNow, Salesforce AgentForce, etc.)
 - GTG-1002 APT simulation module

@@ -43,3 +43,33 @@ november-meeting-extracted.txt
 !package.json
 !pyproject.json
 !schemas/*.json
+# Published fixture sets are deliverables, not run artifacts. Without this the
+# blanket *.json above silently drops them from `git add -A` (see PR #299).
+!fixtures/**/*.json
+# Same reason, third time: the generated coverage JSON is a published artifact
+# that CI asserts is committed. The blanket *.json above dropped it silently and
+# `git add -A` reported success (see PR #316).
+!docs/coverage/*.json
+# Published fixture sets are deliverables, not run artifacts: they are versioned,
+# byte-stable, and meant to be consumed by external evaluation harnesses.
+!reports/round_26/rcl-oracle-fixtures-*.json
+# Same reason, fourth time (see PR #299, #316): the release-claims manifest is the
+# artifact scripts/verify_release_claims.py and testing/test_release_claims.py both
+# read. `git add -A` reported success and committed the validator and its test while
+# silently dropping the file they validate; CI failed on FileNotFoundError. The
+# manifest's own "must be present and non-empty" assertion is what caught it.
+!docs/release-claims.json
+
+# LaTeX build artifacts (docs/paper-dgb/ -- source of truth is main.tex +
+# references.bib; compiled output is regenerated locally per its README)
+*.aux
+*.bbl
+*.blg
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.pdf
+
+# Attestation records are deliverables, not run output. #384
+!attestations/**/*.json

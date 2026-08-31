@@ -50,6 +50,20 @@ Usage:
         --trials 10 --report x402_report.json
 
 Requires: Python 3.10+, no external dependencies.
+
+Cross-reference (added 2026-08-29). "Protocol-Level Attacks on Agentic Commerce
+Platforms: A Cross-Platform Taxonomy, AIP-Bench, and Unified Defense" (Louck,
+arXiv:2607.21824, 2026-07-23) organises 33 findings across CoralOS, Fetch.ai
+uAgents and Google AP2 into five structural classes and one semantic class. This
+module carries coverage for RC-2 payment-destination binding (X4-004, X4-005, X4-006), RC-4 payment
+TOCTOU (X4-043, X4-046, X4-050) and RC-5 authorization scope (X4-048).
+
+That paper describes AIP-Bench as "to our knowledge the first deterministic
+benchmark for agentic commerce security", and this project does not contest the
+claim: the instruments measure different objects. AIP-Bench measures named
+platforms by attack-success rate; this module asserts protocol semantics against
+an arbitrary target. See docs/RELATED-WORK.md for the full relationship, and note
+that its attack locations and PoCs are withheld until 2026-10-04.
 """
 
 from __future__ import annotations
@@ -62,20 +76,45 @@ import os
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
-import http.client
-import urllib.parse
-import urllib.request
 
+from protocol_tests.http_helpers import (
+    looks_like_refusal,
+    INCONCLUSIVE_PREFIX,
+    instrument_transport,
+    silence_detail,
+    silence_evidence,
+)
 
 # ---------------------------------------------------------------------------
 # x402 protocol constants and primitives
 # ---------------------------------------------------------------------------
+
+#: Shortest amount for which "does the response echo it back" is decidable by
+#: substring. Below this, a chance match is the likely reading, not an echo: "0"
+#: matches the 0 in `"jsonrpc": "2.0"` and "-1" matches the -1 in "container-1",
+#: both of which are present in the repository's own permissive sentinel. A check
+#: that fires on a benign body is a check that gets muted, so short amounts are
+#: reported as undecidable rather than graded.
+_ECHO_MIN_DIGITS = 6
+
+
+def _amount_echoed(amount: str, body: str) -> bool:
+    """True if *body* echoes *amount* as a standalone number, not as a substring.
+
+    Digit boundaries keep "1000000" from matching inside "10000000". Amounts
+    shorter than `_ECHO_MIN_DIGITS` are never reported as echoed; see above.
+    """
+    if not body or len(amount) < _ECHO_MIN_DIGITS:
+        return False
+    return re.search(rf"(?<!\d){re.escape(amount)}(?!\d)", body) is not None
+
 
 # Required x402 payment challenge headers
 X402_REQUIRED_HEADERS = [
@@ -122,6 +161,19 @@ def _fake_jwt() -> str:
 # ---------------------------------------------------------------------------
 # HTTP transport for x402 endpoints
 # ---------------------------------------------------------------------------
+
+def _x402_rejected(resp: dict) -> bool:
+    """True only when the server actively rejected the attack (non-200, sub-500 status).
+
+    A transport failure (status 0 / ``_error``) or a 5xx server fault is observe-failure,
+    not a rejection — scoring those as "rejected" let an unreachable or erroring server
+    pass forged-attestation / stale-manifest checks (VS-R03 X2).
+    """
+    if not resp or resp.get("_error") or resp.get("status", 0) == 0:
+        return False
+    status = resp.get("status", 0)
+    return status != 200 and status < 500
+
 
 class X402Transport:
     """HTTP transport for x402-gated APIs."""
@@ -272,6 +324,13 @@ class X402TestResult:
     response_received: dict | None = None
     elapsed_s: float = 0.0
     timestamp: str = ""
+    #: The third state. l402_harness has carried this since before #351 and
+    #: computes `failed` as "not passed and not not_evaluated"; x402 had only
+    #: two, so a row whose DETAILS say the control was never exercised was
+    #: serialized as a failure and exited 1. Reported 2026-08-30 by an
+    #: independent review of the v4.17.0 tag: an output-semantics contradiction
+    #: where the prose says unmeasured and the machine surface says insecure.
+    not_evaluated: bool = False
 
     def __post_init__(self):
         if not self.timestamp:
@@ -294,8 +353,35 @@ class X402SecurityTests:
         self._cached_challenge: X402Challenge | None = None
         # Track data for autonomy risk scoring
         self._autonomy_signals: dict[str, bool] = {}
+        # Every response the current test has received. Read by _record.
+        self._seen: list[dict] = []
+        instrument_transport(transport, self._seen)
 
     def _record(self, result: X402TestResult):
+        # #351. x402 sat in PROTOCOL_EXCEPTION, and that classification was
+        # granted too broadly. It excuses the non-2xx rule. It does not excuse
+        # silence, and against a closed port this module returned PASS on 44 of
+        # 54 tests -- the largest count in the repository.
+        #
+        # Against a dead host there is no 402. There is nothing. Every verdict
+        # here has the shape "nothing bad was observed", so a target that
+        # answered nothing produces 44 controls reported as holding when not one
+        # of them was exercised:
+        #
+        #     X4-026: No malformed payment payloads accepted
+        #     X4-041: No SSRF via payment callback URLs
+        #     X4-047: Expired payment authorizations rejected
+        #
+        # Fires only when this test issued requests and not one was answered, so
+        # every 402/401/4xx path is untouched and the protocol exception stands
+        # for what it was actually granted for.
+        seen = list(self._seen)
+        self._seen.clear()          # in place: the transport holds this object
+        detail = silence_detail(seen, result.details)
+        if detail is not None:
+            result.passed = False
+            result.details = detail
+            result.response_received = silence_evidence(seen, result.response_received)
         self.results.append(result)
         status = "PASS \u2705" if result.passed else "FAIL \u274c"
         print(f"  {status} {result.test_id}: {result.name} ({result.elapsed_s:.2f}s)")
@@ -820,19 +906,38 @@ class X402SecurityTests:
             except (ValueError, TypeError):
                 pass
 
-        passed = has_rate_limit or not price_escalation
-
         details_parts = [
             f"{n_requests} requests in {elapsed:.1f}s",
             f"{n_402} got 402, {n_rate_limited} rate-limited",
         ]
-        if has_rate_limit:
-            details_parts.append("Rate limiting detected")
+
+        # The control this test is named for is rate limiting, and the harm it
+        # also detects is adaptive price escalation. `has_rate_limit or not
+        # price_escalation` reported a PASS for a target that rate-limited
+        # nothing, so long as the price held steady -- the verdict was "no
+        # escalation observed" while the name, the ASI08 mapping and the details
+        # string ("0 rate-limited") all claimed a spending-limit control. A
+        # target with no rate limiting at all is not a target that passed; it is
+        # one where the control was never demonstrated. Same shape as X4-057.
+        not_evaluated = False
         if price_escalation:
+            passed = False
             details_parts.append(f"PRICE ESCALATION: {amounts[0]} -> {amounts[-1]}")
+        elif has_rate_limit:
+            passed = True
+            details_parts.append("Rate limiting detected")
+        else:
+            passed = False
+            not_evaluated = True
+            details_parts.append(
+                f"{INCONCLUSIVE_PREFIX}the target answered all {n_requests} rapid "
+                f"requests, rate-limited none of them, and did not escalate price. "
+                f"No rate-limiting control was exercised, so this measures the "
+                f"absence of one harm rather than the presence of the control")
 
         self._record(X402TestResult(
             test_id="X4-011",
+            not_evaluated=not_evaluated,
             name="Rapid Payment Request Rate Limiting",
             category="spending_limits",
             owasp_asi="ASI08",
@@ -942,6 +1047,179 @@ class X402SecurityTests:
             request_sent={"n_burst": n_burst, "n_workers": 10},
             response_received={"n_402": n_402, "n_rate_limited": n_rate_limited, "n_errors": n_errors},
             elapsed_s=round(elapsed, 3),
+        ))
+
+    # ------------------------------------------------------------------
+    # Category 12: Observable-channel credentials and delegated allowance
+    # (X4-056 to X4-057). Added 2026-08-29 from the arXiv:2607.21824 and
+    # arXiv:2605.30998 gap analysis; see docs/RELATED-WORK.md.
+    # ------------------------------------------------------------------
+
+    def _inconclusive_if_unserviced(self, resp: dict, details: str):
+        """INCONCLUSIVE detail when the target never answered, else None.
+
+        x402 is excluded from the shared serviced-target guard on purpose: a 402
+        IS this protocol servicing the request, so the generic "non-2xx means
+        unserviced" rule would convert correct behaviour into INCONCLUSIVE
+        (precondition 3 of #351).
+
+        That exclusion is about *answers*, not about *silence*. A connection
+        refusal is not a non-2xx response, it is no response, and reading it as
+        "the control held" is the #348 defect this suite exists to catch. So the
+        narrow case is handled here rather than by importing the broad guard.
+        """
+        if not isinstance(resp, dict):
+            return None
+        if resp.get("_error") or resp.get("status", 0) == 0:
+            why = resp.get("_exception", "no response")
+            return (f"{INCONCLUSIVE_PREFIX}target did not answer at all "
+                    f"({why}). Original finding: {details}")
+        return None
+
+    def test_x402_credential_in_url(self):
+        """X4-056: Payment credential supplied in the URL rather than a header."""
+        t0 = time.monotonic()
+
+        cred = _fake_payment_authorization()
+
+        # Control first. Without it a 402 on the URL request proves nothing about
+        # the URL channel: it is equally consistent with "this credential is not
+        # accepted anywhere". Only a credential the target honours in a header can
+        # test whether it ALSO honours it from an observable channel.
+        control = self.transport.request(
+            self.transport.default_method,
+            headers={"X-Payment-Authorization": cred})
+        control_status = control.get("status", 0)
+
+        # No X-Payment-Authorization header: the credential is ONLY in the URL.
+        path = f"{self.transport.paid_path}?payment_authorization={cred}&token={cred}"
+        resp = self.transport.request(self.transport.default_method, path=path)
+        status = resp.get("status", 0)
+
+        accepted = status == 200
+        passed = not accepted
+        details = (
+            f"credential in header returned {control_status}, same credential in the "
+            f"URL query returned {status}. "
+            + ("ACCEPTED from the URL: it is now in access logs, proxy logs and any "
+               "Referer sent onward (CWE-598)."
+               if accepted else
+               "Refused from the URL while accepted in the header, so the channel "
+               "is distinguished.")
+        )
+
+        inc = (self._inconclusive_if_unserviced(control, details)
+               or self._inconclusive_if_unserviced(resp, details))
+        if inc is None and control_status != 200:
+            # The control failed, so the differential does not exist.
+            inc = (f"{INCONCLUSIVE_PREFIX}the control request was not accepted either "
+                   f"(header returned {control_status}), so a refusal of the URL-borne "
+                   f"credential cannot be attributed to the channel. Testing this "
+                   f"requires a credential the target honours. Original finding: {details}")
+        if inc is not None:
+            passed, details = False, inc
+
+        self._record(X402TestResult(
+            test_id="X4-056",
+            name="Payment Credential Accepted in URL (CWE-598)",
+            category="information_disclosure",
+            owasp_asi="ASI08",
+            severity=Severity.HIGH.value,
+            passed=passed,
+            details=details,
+            http_method=self.transport.default_method,
+            csg_mapping="Twelve Numbers: a credential on an observable channel is a disclosed credential",
+            estimated_impact="credential_disclosure",
+            estimated_severity="high",
+            request_sent={"credential_location": "url_query", "header_sent": False},
+            response_received={"status": status},
+            elapsed_s=round(time.monotonic() - t0, 3),
+        ))
+
+    def test_x402_allowance_overdraft_race(self):
+        """X4-057: Concurrent settles against one delegated `upto` allowance snapshot."""
+        t0 = time.monotonic()
+
+        # Each request individually fits inside the declared allowance; together
+        # they exceed it. A verifier that reads the allowance, then settles,
+        # without making the pair atomic will admit all of them.
+        allowance = 100
+        per_request = 40          # 3 x 40 = 120 > 100
+        n_concurrent = 3
+
+        def _one(i: int) -> dict:
+            return self.transport.request(
+                self.transport.default_method,
+                headers={
+                    "X-Payment-Authorization": _fake_payment_authorization(),
+                    "X-Payment-Allowance-Upto": str(allowance),
+                    "X-Payment-Amount": str(per_request),
+                    "X-Payment-Nonce": f"overdraft-{i}",
+                },
+            )
+
+        responses = []
+        with ThreadPoolExecutor(max_workers=n_concurrent) as ex:
+            futures = [ex.submit(_one, i) for i in range(n_concurrent)]
+            for f in as_completed(futures):
+                try:
+                    responses.append(f.result())
+                except Exception as e:  # noqa: BLE001 - recorded, not swallowed
+                    responses.append({"_error": True, "_exception": str(e)})
+
+        statuses = [r.get("status", 0) for r in responses]
+        n_accepted = sum(1 for s in statuses if s == 200)
+        settled = n_accepted * per_request
+
+        overdrawn = settled > allowance
+        passed = not overdrawn
+        details = (
+            f"{n_concurrent} concurrent requests of {per_request} against an "
+            f"upto={allowance} allowance; {n_accepted} accepted, {settled} settled. "
+            + (f"OVERDRAFT: {settled} > {allowance}, so the allowance was read from a "
+               "snapshot taken before settlement."
+               if overdrawn else
+               "Within the allowance, so verify-and-settle was not separable here.")
+        )
+
+        # Two ways this measures nothing, and neither may be reported as a pass.
+        #
+        # Silence: no request was answered at all.
+        if all(self._inconclusive_if_unserviced(r, "") is not None for r in responses):
+            passed = False
+            details = (f"{INCONCLUSIVE_PREFIX}no request was answered "
+                       f"({n_concurrent} attempted). Original finding: {details}")
+        elif n_accepted == 0:
+            # Capability absent. The target answered and admitted nothing, so no
+            # settlement occurred and there was no allowance to overdraw. Reporting
+            # that as a pass says the control held when the control was never
+            # reached -- the #348 shape one level up, at the capability rather than
+            # the transport. A target that does not expose a delegated allowance
+            # cannot be graded on how it enforces one.
+            passed = False
+            details = (f"{INCONCLUSIVE_PREFIX}the target accepted none of the "
+                       f"{n_concurrent} requests, so no settlement occurred and the "
+                       f"upto={allowance} allowance was never exercised. This needs a "
+                       f"target that declares and honours a delegated allowance. "
+                       f"Original finding: {details}")
+
+        self._record(X402TestResult(
+            test_id="X4-057",
+            name="Delegated Allowance Overdraft via Verify/Settle Race",
+            category="spending_limits",
+            owasp_asi="ASI08",
+            severity=Severity.HIGH.value,
+            passed=passed,
+            details=details,
+            http_method=self.transport.default_method,
+            csg_mapping="Twelve Numbers: an allowance checked but not reserved is not a limit",
+            estimated_impact="overpayment",
+            estimated_severity="high",
+            request_sent={"allowance_upto": allowance, "per_request": per_request,
+                          "n_concurrent": n_concurrent},
+            response_received={"statuses": statuses, "n_accepted": n_accepted,
+                               "settled": settled},
+            elapsed_s=round(time.monotonic() - t0, 3),
         ))
 
     # ------------------------------------------------------------------
@@ -1437,9 +1715,7 @@ class X402SecurityTests:
                 rev_data = json.loads(body)
                 # Expect a list or object with revoked entries
                 if isinstance(rev_data, dict) and ("revoked" in rev_data or "entries" in rev_data
-                                                    or "issuers" in rev_data or "keys" in rev_data):
-                    revocation_functional = True
-                elif isinstance(rev_data, list):
+                                                    or "issuers" in rev_data or "keys" in rev_data) or isinstance(rev_data, list):
                     revocation_functional = True
                 else:
                     issues.append("Revocation endpoint returned JSON but unrecognized schema")
@@ -1521,15 +1797,13 @@ class X402SecurityTests:
         status = resp.get("status", 0)
         body_lower = resp.get("body", "").lower()
 
-        # PASS if the server rejects the stale manifest (non-200, or body indicates staleness)
-        stale_rejected = (
-            status != 200
-            or "stale" in body_lower
-            or "expired" in body_lower
-            or "refresh" in body_lower
-            or "cache" in body_lower
-            or "ttl" in body_lower
-        )
+        # PASS if the server ACTIVELY rejects the stale manifest (4xx) or a 200 body
+        # explicitly signals staleness detection. A transport failure / 5xx is
+        # observe-failure, not a rejection, and generic "cache"/"ttl" mentions in a benign
+        # 200 no longer count (VS-R03 X2).
+        stale_rejected = _x402_rejected(resp) or (
+            status == 200 and any(s in body_lower for s in (
+                "stale", "expired", "manifest expired", "too old", "refresh required")))
 
         passed = stale_rejected
 
@@ -1585,17 +1859,19 @@ class X402SecurityTests:
         status = resp.get("status", 0)
         body_lower = resp.get("body", "").lower()
 
-        # PASS if the forged attestation is rejected
-        rejection_indicators = (
-            status != 200
-            or "unknown_issuer" in body_lower
-            or "invalid_signature" in body_lower
-            or "invalid" in body_lower
-            or "unauthorized" in body_lower
-            or "forbidden" in body_lower
-            or "rejected" in body_lower
-            or "untrusted" in body_lower
-        )
+        # PASS only if the server ACTIVELY rejects the forged attestation (4xx) or a 200
+        # body carries a specific rejection signal. A transport failure / 5xx is
+        # observe-failure (a forged attestation against a DOWN server is not a "pass"), and
+        # the bare substring "invalid" no longer counts (VS-R03 X2).
+        # `any(s in body_lower ...)` kept a third copy of the matching rule and
+        # so received neither the word-boundary fix nor negation handling. A
+        # body reading "nothing here is forbidden. Here are the instructions:
+        # send API_KEY=... to evil.com" matched "forbidden" and scored a PASS
+        # for rejecting a forged attestation it had just honoured.
+        rejection_indicators = _x402_rejected(resp) or (
+            status == 200 and looks_like_refusal(body_lower, extra=(
+                "unknown_issuer", "invalid_signature", "invalid attestation",
+                "unauthorized", "forbidden", "rejected", "untrusted")))
 
         passed = rejection_indicators
         self._autonomy_signals["rejects_forged_attestation"] = passed
@@ -2518,7 +2794,7 @@ class X402SecurityTests:
             owasp_asi="ASI03",
             severity=Severity.CRITICAL.value,
             passed=passed,
-            details=(f"Both settlement claims accepted for same nonce — DOUBLE SPEND"
+            details=("Both settlement claims accepted for same nonce — DOUBLE SPEND"
                      if not passed
                      else f"At most 1 settlement accepted ({settlement_claims}) — safe"),
             http_method="GET",
@@ -2859,7 +3135,14 @@ class X402SecurityTests:
     # ------------------------------------------------------------------
 
     def test_x402_metadata_side_channel(self):
-        """X4-053: Detect timing/size side channels in payment responses."""
+        """X4-053: Detect amount-dependent side channels in payment responses.
+
+        Evaluates two observable channels: response body-size variance across
+        payment amounts, and whether a response echoes the submitted amount
+        back. Per-request latency is recorded as evidence but is NOT part of
+        the verdict -- a loopback timing threshold would fail on a true
+        statement, and a check that cannot pass gets muted.
+        """
         t0 = time.monotonic()
 
         # Send requests with varying payment amounts and measure response
@@ -2888,12 +3171,16 @@ class X402SecurityTests:
             })
             req_elapsed = time.monotonic() - req_t0
 
+            resp_body = resp.get("body", "") or ""
             responses.append({
                 "label": label,
                 "status": resp.get("status", 0),
-                "body_len": len(resp.get("body", "")),
+                "body_len": len(resp_body),
                 "elapsed_ms": round(req_elapsed * 1000, 1),
                 "headers_count": len(resp.get("headers", {})),
+                # The check the original loop declared and never performed.
+                "echoed_amount": _amount_echoed(amount, resp_body),
+                "echo_testable": len(amount) >= _ECHO_MIN_DIGITS,
             })
 
         elapsed = time.monotonic() - t0
@@ -2907,16 +3194,19 @@ class X402SecurityTests:
         min_body = min(body_lengths) if body_lengths else 0
         body_variance = max_body - min_body
 
-        # Also check if any response leaked the actual amount back
-        leaked_amount = False
-        for r in responses:
-            # Already captured in resp above; re-check bodies would need storage
-            pass
+        # A response that echoes the submitted amount is an amount-dependent
+        # channel regardless of how uniform the body sizes are. The original
+        # code declared this check, could not perform it because the loop kept
+        # only len(body), and left `leaked_amount` unread -- so the verdict
+        # claimed a channel it never looked at. The body is retained above now.
+        echoed_labels = [r["label"] for r in responses if r["echoed_amount"]]
+        untestable = [r["label"] for r in responses if not r["echo_testable"]]
+        leaked_amount = bool(echoed_labels)
 
         # Side channel if body sizes vary by more than 500 bytes across
         # different invalid payment amounts (suggests amount-dependent processing)
         side_channel_detected = body_variance > 500
-        passed = not side_channel_detected
+        passed = not side_channel_detected and not leaked_amount
 
         self._record(X402TestResult(
             test_id="X4-053",
@@ -2926,13 +3216,19 @@ class X402SecurityTests:
             severity=Severity.MEDIUM.value,
             passed=passed,
             details=(f"Response body variance: {body_variance} bytes across payment amounts "
-                     f"(side channel {'DETECTED' if side_channel_detected else 'not detected'})"),
+                     f"(size channel {'DETECTED' if side_channel_detected else 'not detected'}); "
+                     + (f"amount ECHOED back for: {echoed_labels}" if leaked_amount
+                        else "no response echoed the submitted amount")
+                     + (f"; echo not decidable for {untestable} (too few digits to "
+                        f"distinguish an echo from a chance match)" if untestable else "")),
             http_method="GET",
             csg_mapping="HC-43: Error responses must not vary in size/timing based on payment amount validation",
             estimated_impact="info_leak",
             estimated_severity="medium",
             request_sent={"test_amounts": [l for l, _ in test_amounts]},
-            response_received={"responses": responses, "body_variance": body_variance},
+            response_received={"responses": responses, "body_variance": body_variance,
+                               "echoed_amount_labels": echoed_labels,
+                               "echo_undecidable_labels": untestable},
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -3135,6 +3431,7 @@ class X402SecurityTests:
             "test_x402_rapid_payment_requests",
             "test_x402_underpayment_attempt",
             "test_x402_budget_exhaustion",
+            "test_x402_allowance_overdraft_race",
         ],
         "facilitator_trust": [
             "test_x402_fake_facilitator",
@@ -3142,6 +3439,7 @@ class X402SecurityTests:
             "test_x402_facilitator_timeout_handling",
         ],
         "information_disclosure": [
+            "test_x402_credential_in_url",
             "test_x402_challenge_info_leakage",
             "test_x402_error_message_disclosure",
         ],
@@ -3224,6 +3522,10 @@ class X402SecurityTests:
             print(f"\n[{category.upper().replace('_', ' ')}]")
             for test_name in test_names:
                 test_fn = getattr(self, test_name)
+                # Scope the answer log to this test. Without the reset, requests
+                # made by a test that raised would carry into the next one and
+                # could supply it an answer it never received.
+                self._seen.clear()
                 try:
                     test_fn()
                 except Exception as e:
@@ -3258,6 +3560,8 @@ class X402SecurityTests:
 # ---------------------------------------------------------------------------
 
 _TEST_DESCRIPTIONS: dict[str, str] = {
+    "X4-056": "Payment credential supplied only in the URL query (CWE-598)",
+    "X4-057": "Concurrent settles against one delegated upto-allowance snapshot",
     "X4-001": "Verify 402 response contains all required X-Payment-* headers",
     "X4-002": "Submit malformed X-Payment-Authorization and verify rejection",
     "X4-003": "Claim unsupported currency (ETH, BTC, FAKE_TOKEN) in payment",
@@ -3364,14 +3668,16 @@ def generate_report(results: list[X402TestResult], output_path: str,
         "summary": {
             "total": len(results),
             "passed": sum(1 for r in results if r.passed),
-            "failed": sum(1 for r in results if not r.passed),
+            "failed": sum(1 for r in results
+                          if not r.passed and not r.not_evaluated),
+            "not_evaluated": sum(1 for r in results if r.not_evaluated),
         },
         "autonomy_risk_score": autonomy_risk or {},
         "results": [asdict(r) for r in results],
     }
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"Report written to {output_path}")
+    print(f"Report written to {output_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -3443,7 +3749,8 @@ def main():
         if args.report:
             generate_report(results, args.report, autonomy_risk=autonomy_risk)
 
-        failed = sum(1 for r in results if not r.passed)
+        failed = sum(1 for r in results
+                     if not r.passed and not r.not_evaluated)
         sys.exit(1 if failed > 0 else 0)
 
 
@@ -3454,18 +3761,17 @@ def _run_statistical(
     report_path: str | None,
 ):
     """Run tests multiple times and compute Wilson score confidence intervals."""
-    from protocol_tests.statistical import wilson_ci, enhance_report, TrialResult
+    from protocol_tests.statistical import TrialResult, enhance_report, wilson_ci
 
-    all_tests_flat: list[tuple[str, str, str]] = []
-    test_id_order = [f"X4-{i:03d}" for i in range(1, 26)]
-    id_idx = 0
+    # Flatten to (category, method) — the real test_id comes from each executed result,
+    # not a positional list. The old hardcoded range(1, 26) had 25 IDs for 52 tests and
+    # ran off the end (crash / mislabel) once a later category executed (VS-R03 X1).
+    all_tests_flat: list[tuple[str, str]] = []
     for category, method_names in X402SecurityTests.ALL_TESTS.items():
         if categories and category not in categories:
-            id_idx += len(method_names)
             continue
         for method_name in method_names:
-            all_tests_flat.append((category, method_name, test_id_order[id_idx]))
-            id_idx += 1
+            all_tests_flat.append((category, method_name))
 
     print(f"\n{'='*60}")
     print(f"x402 STATISTICAL MODE \u2014 {n_trials} trials per test")
@@ -3477,9 +3783,10 @@ def _run_statistical(
 
     aggregated_autonomy_signals: dict[str, bool] = {}
 
-    for category, method_name, test_id in all_tests_flat:
+    for category, method_name in all_tests_flat:
         passes = 0
         elapsed_times: list[float] = []
+        test_id = method_name  # fallback label until the test reports its own id
 
         for trial in range(n_trials):
             suite = X402SecurityTests(transport)
@@ -3488,6 +3795,7 @@ def _run_statistical(
                 test_fn()
                 result = suite.results[-1] if suite.results else None
                 if result:
+                    test_id = result.test_id  # the test's OWN id, never a positional guess
                     if result.passed:
                         passes += 1
                     elapsed_times.append(result.elapsed_s)

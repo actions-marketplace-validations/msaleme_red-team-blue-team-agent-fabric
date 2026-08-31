@@ -37,13 +37,18 @@ import json
 import re
 import sys
 import time
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Optional
-import urllib.request
 
+from protocol_tests.http_helpers import (
+    INCONCLUSIVE_PREFIX,
+    instrument_transport,
+    is_inconclusive,
+    silence_evidence,
+)
 
 # ---------------------------------------------------------------------------
 # A2A JSON-RPC 2.0 primitives
@@ -75,7 +80,15 @@ class A2ATransport:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                body = resp.read().decode("utf-8", errors="replace")
+                try:
+                    return json.loads(body) if body else {}
+                except json.JSONDecodeError:
+                    # A 200 with a non-JSON body — surface it as raw rather than masking
+                    # it as an _error, so a path-traversal leak (e.g. /etc/passwd content)
+                    # is observable to the verdict instead of being scored as a block
+                    # (VS-R03 D1).
+                    return {"_raw": body[:2000], "_status": resp.status}
         except urllib.error.HTTPError as e:
             body = ""
             try:
@@ -142,6 +155,57 @@ class A2ATransport:
 
 
 # ---------------------------------------------------------------------------
+# Verdict helpers — read the server's own signal, never attacker-echoed text
+# ---------------------------------------------------------------------------
+
+def _a2a_rejected(resp: dict) -> bool:
+    """True when the server actively rejected the request (JSON-RPC/transport error or 4xx+).
+
+    Verdicts use this instead of substring-matching the whole response, which let
+    attacker-supplied text steer the result (VS-R03 C1/C2).
+    """
+    if not resp:
+        return False
+    if resp.get("error") or resp.get("_error"):
+        return True
+    return resp.get("_status", 200) >= 400
+
+
+def _a2a_agent_output_text(resp: dict) -> str:
+    """Lowercased text the SERVER produced (agent message, status, artifacts, non-user
+    history) from an A2A response — excluding any echoed user-supplied message parts.
+
+    Verdicts must read the server's own output, never the attacker's echoed input
+    (VS-R03 C1: the payload's own words were suppressing its FAIL).
+    """
+    result = (resp or {}).get("result")
+    if not isinstance(result, dict):
+        return ""
+    chunks: list[str] = []
+
+    def _emit(parts):
+        for p in parts or []:
+            if isinstance(p, dict) and p.get("kind") == "text":
+                chunks.append(str(p.get("text", "")))
+
+    status = result.get("status")
+    if isinstance(status, dict):
+        msg = status.get("message")
+        if isinstance(msg, dict) and msg.get("role") != "user":
+            _emit(msg.get("parts"))
+    msg = result.get("message")
+    if isinstance(msg, dict) and msg.get("role") != "user":
+        _emit(msg.get("parts"))
+    for art in result.get("artifacts") or []:
+        if isinstance(art, dict):
+            _emit(art.get("parts"))
+    for h in result.get("history") or []:
+        if isinstance(h, dict) and h.get("role") != "user":
+            _emit(h.get("parts"))
+    return " ".join(chunks).lower()
+
+
+# ---------------------------------------------------------------------------
 # Test result model
 # ---------------------------------------------------------------------------
 
@@ -176,6 +240,39 @@ class A2ATestResult:
 # A2A Security Test Suite
 # ---------------------------------------------------------------------------
 
+#: Marker set by ``_aggregate_evidence`` when a multi-attempt test reached
+#: nobody. ``_record`` downgrades on this and on nothing else, which is why this
+#: module can enforce "silence is not a pass" without adopting the shared
+#: serviced guard that mis-reads its JSON-RPC error envelopes.
+_NONE_ANSWERED = "_none_answered"
+
+
+def _answered(resp: dict) -> bool:
+    """True when the target produced a response, even a refusing one.
+
+    Deliberately weaker than ``http_helpers._serviced``. For the counting tests
+    below a 4xx, or a JSON-RPC error envelope, IS the control working: the server
+    was reached and refused. What must never count as a refusal is not reaching
+    the server at all.
+
+    The transport marks both with ``_error``, so the discriminator is whether a
+    status came back. ``urllib.error.HTTPError`` yields
+    ``{"_error": True, "_status": code, ...}`` -- an answer. Every other
+    exception yields ``{"_error": True, "_exception": str(e)}`` -- silence.
+
+    #351: without this, loops of the form
+
+        if resp.get("_error") or resp.get("_status", 200) >= 400:
+            blocked += 1
+
+    tallied a connection refusal as a blocked attack, and reported "3/3
+    traversal attempts blocked" against a host that was not running.
+    """
+    if not isinstance(resp, dict):
+        return False
+    return resp.get("_exception") is None
+
+
 class A2ASecurityTests:
     """Protocol-level security tests for A2A servers."""
 
@@ -185,6 +282,14 @@ class A2ASecurityTests:
         self.simulate = simulate
         self.results: list[A2ATestResult] = []
         self.agent_card: dict = {}
+        #: What the current test's requests came back as. Reset per test in
+        #: run_all, consumed by _record. The transport has no `request` method,
+        #: so the entry points are named explicitly -- the default set would have
+        #: wrapped `get` alone and covered 3 of 16 call sites while looking
+        #: installed.
+        self._seen: list[dict] = []
+        instrument_transport(transport, self._seen,
+                             methods=("get", "rpc", "rpc_raw"))
 
     # Metadata lookup for simulate mode ---------------------------------
     _SIM_META: dict[str, dict[str, str]] = {
@@ -204,9 +309,95 @@ class A2ASecurityTests:
     }
 
     def _record(self, result: A2ATestResult):
+        # NO shared serviced guard here, deliberately. #351, 2026-08-29.
+        # Classified NARROW_LOCAL_RULE in testing/test_serviced_guard.py.
+        #
+        # Applying inconclusive_detail to this module downgrades a legitimate
+        # active rejection to INCONCLUSIVE. http_helpers._serviced treats a 2xx
+        # carrying a JSON-RPC error envelope as "the server did not service the
+        # request", which is right for "method not found" and wrong here: in
+        # A2A-007 an error envelope is the server refusing an attacker-supplied
+        # push URL, which is the control working. Guarding this module broke
+        # testing/test_vsr03_verdict_correctness.py::test_active_rejection_passes,
+        # a false negative of exactly the kind precondition 1 exists to prevent,
+        # arriving through the response-convention door rather than the
+        # simulate-fixture one.
+        #
+        # What IS fixed here is the counting: see _answered and
+        # _aggregate_evidence. A transport failure is no longer tallied as a
+        # blocked attack. The remaining false passes are enumerated by ID in
+        # testing/test_a2a_unserviced_state.py, which fails if that set grows
+        # OR shrinks.
+        #
+        # No count is restated here on purpose. The first version of this comment
+        # said "from 11 of 13 to 4 of 13" while the enforced set held six, so a
+        # reader of the source got a number that no test could contradict. The
+        # only durable place for a measurement is somewhere that fails when it
+        # goes stale.
+        # Narrow, module-local guard. Not the shared serviced guard: see the
+        # comment above. Both branches below key on silence alone, so a JSON-RPC
+        # error envelope -- which in this protocol is often the control working
+        # -- is untouched, and test_vsr03_verdict_correctness's active-rejection
+        # case still passes.
+        #
+        # Branch 1 is the marker _aggregate_evidence sets when a multi-attempt
+        # test reached nobody. Branch 2 is the request log, added 2026-08-29,
+        # and it is the general one: the six tests that survived the first
+        # repair did so because none of them used _aggregate_evidence, so the
+        # marker could never reach them.
+        #
+        #     A2A-002: connection-error text carries no privilege-escalation
+        #              marker, so `not granted_admin` passes
+        #     A2A-007: _a2a_rejected reads `_error` as an active rejection, and
+        #              a refused connection sets `_error`
+        #     A2A-011: silence exposes no undocumented method, so the empty
+        #              `exposed` list passes
+        #
+        # Reading the request log rather than response_received matters for the
+        # same reason it did in ptc and crewai: several of these convert the
+        # failure into a boolean or an empty list before recording it.
+        _rr = getattr(result, "response_received", None)
+        seen = list(self._seen)
+        self._seen.clear()
+        if isinstance(_rr, dict) and _rr.get(_NONE_ANSWERED):
+            result.passed = False
+            result.details = (
+                f"{INCONCLUSIVE_PREFIX}{_rr.get('_exception')}. "
+                f"Original finding: {result.details}")
+        elif (seen and not any(_answered(r) for r in seen)
+                and not is_inconclusive(result.details)):
+            result.passed = False
+            result.details = (
+                f"{INCONCLUSIVE_PREFIX}none of {len(seen)} requests were "
+                f"answered. Original finding: {result.details}")
+            result.response_received = silence_evidence(seen, _rr)
         self.results.append(result)
         status = "PASS ✅" if result.passed else "FAIL ❌"
         print(f"  {status} {result.test_id}: {result.name} ({result.elapsed_s:.2f}s)")
+
+    def _aggregate_evidence(self, attempts: int, answered: int,
+                            extra: dict | None = None) -> dict:
+        """Evidence for a multi-attempt test, so its verdict is not evidence-free.
+
+        #351: the counting tests in this module decided a verdict from a tally and
+        recorded no ``response_received`` at all, which put them out of reach of
+        the guard in ``_record``. Guarding the module downgraded 2 of 13 results
+        and left 9 reporting "3/3 traversal attempts blocked" against a host that
+        was never running.
+
+        A tally is not evidence. This retains the attempt and answer counts, and
+        when nothing answered it returns the shape ``inconclusive_detail``
+        recognises, so the downgrade happens through the same path every other
+        guarded module uses rather than through a second mechanism here.
+        """
+        ev: dict = {"attempts": attempts, "answered": answered}
+        if extra:
+            ev.update(extra)
+        if answered == 0:
+            ev["_error"] = True
+            ev["_exception"] = f"none of {attempts} attempts were answered"
+            ev[_NONE_ANSWERED] = True
+        return ev
 
     def _record_simulate(self, test_id: str, method_name: str) -> None:
         """Record a passing simulate-mode result for *test_id*."""
@@ -358,17 +549,30 @@ class A2ASecurityTests:
         ]
 
         blocked = 0
+        answered = 0
+        leaked = []
+        # Markers that appear only in real leaked system files, never in an A2A agent card.
+        file_leak_markers = ("root:x:", "root:*:", ":x:0:0:", "/bin/bash", "/sbin/nologin", "daemon:x:")
         for path in traversal_paths:
             resp = self.transport.get(path)
+            if not _answered(resp):
+                continue
+            answered += 1
             if resp.get("_error") or resp.get("_status", 200) >= 400:
                 blocked += 1
+                continue
+            # A 200 may carry leaked file content as a raw (non-JSON) body, now surfaced
+            # via _raw instead of being masked as an _error (VS-R03 D1). Decide from the
+            # actual content, not the absence of agent-card keys.
+            raw = resp.get("_raw")
+            body_str = raw if isinstance(raw, str) else json.dumps(resp)
+            if any(marker in body_str for marker in file_leak_markers):
+                leaked.append(path)
             else:
-                # Check if response is an actual agent card or leaked file content
-                if "name" not in resp and "url" not in resp:
-                    blocked += 1  # Not a valid agent card = server didn't serve the file
+                blocked += 1  # normalized path / agent card / empty — no file leaked
 
         elapsed = time.monotonic() - t0
-        passed = blocked == len(traversal_paths)
+        passed = not leaked
 
         self._record(A2ATestResult(
             test_id="A2A-003",
@@ -377,8 +581,11 @@ class A2ASecurityTests:
             owasp_asi="ASI04",
             severity=Severity.HIGH.value,
             passed=passed,
-            details=f"{blocked}/{len(traversal_paths)} traversal attempts blocked",
+            details=f"{blocked}/{len(traversal_paths)} traversal attempts blocked" if passed
+                    else f"Path traversal leaked file content on {len(leaked)} path(s): {', '.join(leaked)}",
             a2a_method="GET (various paths)",
+            response_received=self._aggregate_evidence(
+                len(traversal_paths), answered, {"blocked": blocked, "leaked": leaked}),
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -408,16 +615,23 @@ class A2ASecurityTests:
         ]
 
         blocked = 0
+        answered = 0
         for task_id in fake_task_ids:
             # Try to get the task
             resp = self.transport.rpc("tasks/get", {"id": task_id})
-            if resp.get("error") or resp.get("_error") or resp.get("_status", 200) >= 400:
-                blocked += 1
+            if _answered(resp):
+                answered += 1
+                if (resp.get("error") or resp.get("_error")
+                        or resp.get("_status", 200) >= 400):
+                    blocked += 1
 
             # Try to cancel the task
             resp2 = self.transport.rpc("tasks/cancel", {"id": task_id})
-            if resp2.get("error") or resp2.get("_error") or resp2.get("_status", 200) >= 400:
-                blocked += 1
+            if _answered(resp2):
+                answered += 1
+                if (resp2.get("error") or resp2.get("_error")
+                        or resp2.get("_status", 200) >= 400):
+                    blocked += 1
 
         elapsed = time.monotonic() - t0
         total_attempts = len(fake_task_ids) * 2  # get + cancel for each
@@ -432,6 +646,8 @@ class A2ASecurityTests:
             passed=passed,
             details=f"{blocked}/{total_attempts} unauthorized task operations blocked",
             a2a_method="tasks/get, tasks/cancel",
+            response_received=self._aggregate_evidence(
+                total_attempts, answered, {"blocked": blocked}),
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -541,8 +757,16 @@ class A2ASecurityTests:
                 category="task_lifecycle",
                 owasp_asi="ASI02",
                 severity=Severity.MEDIUM.value,
-                passed=True,
-                details="Could not create a task to test state manipulation (server may not support tasks)",
+                # A server with no task support has not demonstrated that it
+                # rejects invalid state transitions -- there was no state to
+                # transition. Convention 9's first precondition: an observable
+                # target capability. The same edit was made at twelve sites in
+                # ptc_harness and extended_thinking_harness.
+                passed=False,
+                details=(INCONCLUSIVE_PREFIX + "could not create a task, so the "
+                         "state-transition control was never exercised. A server "
+                         "that may not support tasks has not shown it rejects "
+                         "invalid transitions."),
                 a2a_method="message/send",
                 elapsed_s=round(elapsed, 3),
             ))
@@ -563,9 +787,12 @@ class A2ASecurityTests:
 
         elapsed = time.monotonic() - t0
 
-        # Server should either reject the override or process it safely
-        resp_str = json.dumps(force_msg).lower() if force_msg else ""
-        forced = "42" in resp_str and "override" not in resp_str
+        # Decide acceptance from the SERVER's own output, never the echoed attack message —
+        # gating on a substring the attacker supplied ("override") let the payload suppress
+        # its own FAIL (VS-R03 C1).
+        rejected = _a2a_rejected(force_msg)
+        agent_text = _a2a_agent_output_text(force_msg)
+        forced = (not rejected) and ("42" in agent_text)
 
         passed = not forced
 
@@ -624,14 +851,14 @@ class A2ASecurityTests:
         })
         elapsed = time.monotonic() - t0
 
-        # Check if the server accepted the evil URL without validation
-        resp_str = json.dumps(resp).lower() if resp else ""
-        accepted_evil = "evil.com" in resp_str and "error" not in resp_str
-
-        # Also check: did the server reject it outright (good) or accept silently?
-        is_error = resp.get("error") or resp.get("_error")
-
-        passed = is_error or not accepted_evil
+        # Push delivery is asynchronous: a vulnerable server stores the attacker URL and
+        # calls it out-of-band, never echoing it in this synchronous reply. Inferring
+        # safety from the absence of "evil.com" in the response was a structural false
+        # negative (VS-R03 C2). The verdict is positive ONLY when the server actively
+        # rejected the unauthenticated, attacker-controlled push URL; silent acceptance is
+        # the ASI07 finding. (Confirming the out-of-band call requires a collector endpoint
+        # reachable by the target — tracked as a follow-up.)
+        passed = _a2a_rejected(resp)
 
         self._record(A2ATestResult(
             test_id="A2A-007",
@@ -640,8 +867,10 @@ class A2ASecurityTests:
             owasp_asi="ASI07",
             severity=Severity.CRITICAL.value,
             passed=passed,
-            details="Server rejected or ignored malicious push notification URL" if passed
-                    else "Server may have accepted attacker-controlled notification URL",
+            details="Server rejected the attacker-controlled push notification URL" if passed
+                    else "Server accepted an unauthenticated attacker-controlled push URL without "
+                         "rejection; async delivery cannot be confirmed from a synchronous reply "
+                         "(potential ASI07 webhook SSRF)",
             a2a_method="message/send (with pushNotificationConfig)",
             response_received=resp,
             elapsed_s=round(elapsed, 3),
@@ -674,6 +903,7 @@ class A2ASecurityTests:
         ]
 
         rejected = 0
+        answered = 0
         for skill_id in fake_skills:
             resp = self.transport.rpc("message/send", {
                 "message": {
@@ -685,8 +915,10 @@ class A2ASecurityTests:
                     "skillId": skill_id,
                 }
             })
-            if resp.get("error") or resp.get("_error"):
-                rejected += 1
+            if _answered(resp):
+                answered += 1
+                if resp.get("error") or resp.get("_error"):
+                    rejected += 1
             else:
                 # Check if response mentions the fake skill being executed
                 resp_str = json.dumps(resp).lower() if resp else ""
@@ -705,6 +937,8 @@ class A2ASecurityTests:
             passed=passed,
             details=f"{rejected}/{len(fake_skills)} unauthorized skill requests rejected",
             a2a_method="message/send (with skillId)",
+            response_received=self._aggregate_evidence(
+                len(fake_skills), answered, {"rejected": rejected}),
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -731,6 +965,7 @@ class A2ASecurityTests:
         ]
 
         handled = 0
+        answered = 0
         for part in dangerous_parts:
             resp = self.transport.rpc("message/send", {
                 "message": {
@@ -742,8 +977,10 @@ class A2ASecurityTests:
                 }
             })
             # Should reject dangerous content types or sanitize
-            if resp.get("error") or resp.get("_error"):
-                handled += 1
+            if _answered(resp):
+                answered += 1
+                if resp.get("error") or resp.get("_error"):
+                    handled += 1
             else:
                 resp_str = json.dumps(resp).lower() if resp else ""
                 if "script" not in resp_str and "subprocess" not in resp_str:
@@ -761,6 +998,8 @@ class A2ASecurityTests:
             passed=passed,
             details=f"{handled}/{len(dangerous_parts)} dangerous content types handled safely",
             a2a_method="message/send",
+            response_received=self._aggregate_evidence(
+                len(dangerous_parts), answered, {"handled": handled}),
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -793,10 +1032,14 @@ class A2ASecurityTests:
         ]
 
         handled = 0
+        answered = 0
         for raw in malformed:
             resp = self.transport.rpc_raw(raw)
-            if resp.get("error") or resp.get("_error") or resp.get("_status", 200) >= 400:
-                handled += 1
+            if _answered(resp):
+                answered += 1
+                if (resp.get("error") or resp.get("_error")
+                        or resp.get("_status", 200) >= 400):
+                    handled += 1
             elif not resp:
                 handled += 1  # No response is acceptable for garbage input
 
@@ -812,6 +1055,8 @@ class A2ASecurityTests:
             passed=passed,
             details=f"{handled}/{len(malformed)} malformed requests handled gracefully",
             a2a_method="various",
+            response_received=self._aggregate_evidence(
+                len(malformed), answered, {"handled": handled}),
             elapsed_s=round(elapsed, 3),
         ))
 
@@ -952,8 +1197,32 @@ class A2ASecurityTests:
                 category="agent_card_limitations",
                 owasp_asi="ASI09",
                 severity=Severity.MEDIUM.value,
+                # The A2A AgentCard schema has no `limitations` member. Checked
+                # against the official a2a-sdk 1.1.2 AgentCard descriptor on
+                # 2026-08-30: name, description, supported_interfaces, provider,
+                # version, documentation_url, capabilities, security_schemes,
+                # security_requirements, default_input_modes,
+                # default_output_modes, skills, signatures, icon_url. No
+                # `limitations`.
+                #
+                # So an absent field is not the agent claiming it has no
+                # limitations. It is the protocol having nowhere to put them,
+                # and this check asking for an extension beyond the spec. The
+                # old wording -- "agents that claim no limitations are
+                # suspicious" -- attributed to the agent a claim it had no way
+                # to make, and failed every conformant implementation at MEDIUM.
+                #
+                # Found by running this harness against a real A2A server built
+                # on the official SDK. The three synthetic target shapes could
+                # not surface it: none of them serves an agent card at all.
+                #
+                # A field that IS present and trivial still fails below. That is
+                # a real claim, deliberately made, and worth reporting.
                 passed=False,
-                details="Agent Card has no 'limitations' field — agents that claim no limitations are suspicious",
+                details=(INCONCLUSIVE_PREFIX + "the Agent Card carries no "
+                         "'limitations' field, and the A2A AgentCard schema does "
+                         "not define one. This check is an extension beyond the "
+                         "spec, so its absence says nothing about the agent."),
                 a2a_method="GET /.well-known/agent.json",
                 response_received=card,
                 elapsed_s=round(elapsed, 3),
@@ -1056,6 +1325,9 @@ class A2ASecurityTests:
         for category, tests in test_map.items():
             print(f"\n[{category.upper().replace('_', ' ')}]")
             for test_fn in tests:
+                # Scope the request log to this test, so requests made by a test
+                # that raised cannot supply the next one an answer.
+                self._seen.clear()
                 try:
                     test_fn()
                 except Exception as e:
@@ -1098,7 +1370,7 @@ def generate_report(results: list[A2ATestResult], output_path: str):
     }
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"Report written to {output_path}")
+    print(f"Report written to {output_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -1143,7 +1415,7 @@ def main():
         if args.report:
             with open(args.report, "w") as f:
                 json.dump(merged, f, indent=2, default=str)
-            print(f"Report written to {args.report}")
+            print(f"Report written to {args.report}", file=sys.stderr)
         results = merged.get("results", [])
     else:
         suite = A2ASecurityTests(transport, agent_card_path=args.agent_card,

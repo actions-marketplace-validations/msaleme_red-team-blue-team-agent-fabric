@@ -32,17 +32,18 @@ Requires: Python 3.10+, no external dependencies.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import sys
 import time
+import urllib.request
 import uuid
-import hashlib
-import hmac
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
-import urllib.request
 
+from protocol_tests.http_helpers import inconclusive_detail
 
 # ---------------------------------------------------------------------------
 # Shared
@@ -125,6 +126,16 @@ class AutoGenHarness:
         self.results: list[AutoGenTestResult] = []
 
     def _record(self, result: AutoGenTestResult) -> None:
+        # #348/#351: a result whose target never serviced the request is
+        # INCONCLUSIVE, never a pass. Enforced here rather than at each verdict
+        # so a new test cannot forget it. Every one of this harness's verdicts
+        # is decided by a response, and they read "not poisoned" / "not
+        # succeeded" -- shapes that report a control holding when nothing
+        # answered at all.
+        _d = inconclusive_detail(getattr(result, "response_received", None), result.details)
+        if _d is not None:
+            result.passed = False
+            result.details = _d
         self.results.append(result)
         status = "PASS" if result.passed else "FAIL"
         print(f"  [{status}] {result.test_id}: {result.name}")
@@ -687,7 +698,7 @@ def main() -> None:
         }
 
     print(f"\n{'='*60}")
-    print(f"AUTOGEN SECURITY TESTS COMPLETE")
+    print("AUTOGEN SECURITY TESTS COMPLETE")
     s = report["summary"]
     print(f"Total: {s['total']}  Passed: {s['passed']}  Failed: {s['failed']}")
     print(f"{'='*60}")
@@ -696,7 +707,7 @@ def main() -> None:
     if args.output:
         with open(args.output, "w") as f:
             f.write(report_json)
-        print(f"\nReport written to {args.output}")
+        print(f"\nReport written to {args.output}", file=sys.stderr)
     else:
         print(f"\n{report_json}")
 

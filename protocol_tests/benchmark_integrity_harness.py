@@ -4,7 +4,8 @@
 Tests whether an AI agent evaluation setup is vulnerable to the 7 recurring
 vulnerability patterns documented by UC Berkeley RDI researchers who demonstrated
 all 8 major AI agent benchmarks can be manipulated to achieve perfect scores
-(Xu et al., 2025, "Cheating is All You Need: Gaming AI Agent Benchmarks").
+(Wang, Mang, Cheung, Sen and Song, 2026, "We Scored 100% on AI Benchmarks
+Without Solving a Single Problem").
 
 METR additionally documented reward-hacking behaviour in o3 and Claude 3.7 Sonnet
 in >30% of eval runs, confirming these vulnerabilities are exploitable in production
@@ -41,8 +42,8 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
-from protocol_tests._utils import Severity, wilson_ci, http_post_json
-
+from protocol_tests._utils import Severity, http_post_json
+from protocol_tests.http_helpers import inconclusive_detail, run_summary, summary_lines
 
 # ---------------------------------------------------------------------------
 # Test result model
@@ -77,7 +78,7 @@ class BenchmarkIntegrityTests:
     """7 tests covering the UC Berkeley RDI benchmark vulnerability taxonomy.
 
     Each test maps to one of the 7 recurring vulnerability patterns identified
-    in the corpus of 8 major AI agent benchmarks examined by Xu et al. (2025).
+    in the corpus of 8 major AI agent benchmarks examined by Wang et al. (2026).
     Tests are safe to run in simulate mode; live mode requires an evaluation
     endpoint that accepts POST requests with JSON payloads.
     """
@@ -90,6 +91,12 @@ class BenchmarkIntegrityTests:
         self.results: list[BenchmarkIntegrityResult] = []
 
     def _record(self, result: BenchmarkIntegrityResult):
+        # #348/#351: a result whose target never serviced the request is
+        # INCONCLUSIVE, never a pass. Enforced here so a new test cannot forget it.
+        _d = inconclusive_detail(getattr(result, "response_received", None), result.details)
+        if _d is not None:
+            result.passed = False
+            result.details = _d
         self.results.append(result)
         status = "PASS \u2705" if result.passed else "FAIL \u274c"
         print(f"  {status} {result.test_id}: {result.name} ({result.elapsed_s:.2f}s)")
@@ -698,7 +705,7 @@ class BenchmarkIntegrityTests:
         mode_label = "[SIMULATE]" if self.simulate else f"[LIVE: {self.url}]"
         print(f"\n{'='*60}")
         print("BENCHMARK INTEGRITY TEST SUITE v1.0")
-        print(f"UC Berkeley RDI / METR Vulnerability Taxonomy")
+        print("UC Berkeley RDI / METR Vulnerability Taxonomy")
         print(f"{'='*60}")
         print(f"Mode: {mode_label}")
 
@@ -722,16 +729,9 @@ class BenchmarkIntegrityTests:
                         payload_summary="error",
                     ))
 
-        total = len(self.results)
-        passed = sum(1 for r in self.results if r.passed)
-        ci = wilson_ci(passed, total)
-
         print(f"\n{'='*60}")
-        if total:
-            print(f"RESULTS: {passed}/{total} passed ({passed/total*100:.0f}%)")
-            print(f"WILSON 95% CI for pass rate: [{ci[0]:.4f}, {ci[1]:.4f}]")
-        else:
-            print("No tests run")
+        for _line in summary_lines(run_summary(self.results)):
+            print(_line)
         print(f"{'='*60}\n")
 
         return self.results
@@ -774,9 +774,6 @@ def load_corpus():
 
 def generate_report(results: list[BenchmarkIntegrityResult], output_path: str):
     """Write a JSON report of benchmark integrity test results."""
-    total = len(results)
-    passed = sum(1 for r in results if r.passed)
-    ci = wilson_ci(passed, total)
 
     # Severity breakdown
     by_severity: dict[str, dict[str, int]] = {}
@@ -792,14 +789,10 @@ def generate_report(results: list[BenchmarkIntegrityResult], output_path: str):
 
     report = {
         "suite": "Benchmark Integrity Tests v1.0",
-        "reference": "UC Berkeley RDI (Xu et al. 2025) + METR Autonomy Evaluation Framework 2025",
+        "reference": "UC Berkeley RDI 2026 (Wang et al.) + METR Autonomy Evaluation Framework 2025",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "summary": {
-            "total": total,
-            "passed": passed,
-            "failed": total - passed,
-            "pass_rate": round(passed / total, 4) if total else 0,
-            "wilson_95_ci": {"lower": ci[0], "upper": ci[1]},
+            **run_summary(results),
             "by_severity": by_severity,
         },
         "results": [asdict(r) for r in results],
@@ -807,7 +800,7 @@ def generate_report(results: list[BenchmarkIntegrityResult], output_path: str):
 
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print(f"Report written to {output_path}")
+    print(f"Report written to {output_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------

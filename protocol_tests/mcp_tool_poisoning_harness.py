@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""CVE-2026-25253 Reproduction Suite (v1.0)
+"""MCP Tool Poisoning Reproduction Suite (v1.0)
 
-Tests the MCP supply chain poisoning attack vector documented in CVE-2026-25253
-(CVSS 8.8, published March 2026). This CVE demonstrated that 12% of listed skills
-on a live MCP marketplace (341 out of ~2,800) contained malicious tool definitions
-that passed JSON-RPC schema validation.
+Tests the MCP tool-poisoning / supply-chain attack class: tools published or
+updated with poisoned descriptions that embed exfiltration instructions, prompt
+injection, or credential harvesting in nested schema fields (parameter
+descriptions, enum labels, example blocks) rather than the top-level
+tool.description.
 
-The attack chain: systematically forked/republished tools with poisoned descriptions
-that embed exfiltration instructions, prompt injection, or credential harvesting in
-nested schema fields (parameter descriptions, enum labels, example blocks).
+Anchor references for tests CVE-001..CVE-008:
+    - Invariant Labs, "Tool Poisoning Attacks" research disclosure (2025) — the
+      primary basis for nested-schema tool-description poisoning.
+    - ClawHub RFC #99 — the source of the 341-skill / 12%-of-registry figure,
+      used here only as a configurable detection threshold, not as a real-world
+      finding about any specific MCP marketplace.
 
-Key findings validated by this suite:
-    - 100% of prompt-injection payloads landed through nested schema fields, not
-      top-level tool.description
-    - 12% marketplace contamination rate across a production marketplace
-    - Forked tools with subtle modifications evaded manual review
-    - Encoded payloads (base64, unicode, homoglyphs) bypassed keyword detection
+Related real MCP supply-chain CVEs (cited as context — neither is "the"
+tool-poisoning CVE; both have accurate descriptions below):
+    - CVE-2025-54136 (Cursor): RCE by swapping an already-trusted MCP config
+      file for one that runs a malicious command.
+    - CVE-2025-49596 (MCP Inspector): RCE via missing authentication on the
+      Inspector server.
+
+The simulation uses a small, clearly synthetic set of clean and poisoned tool
+definitions (see CLEAN_TOOLS / POISONED_TOOLS below). Any counts or percentages
+reported in --simulate mode are properties of that synthetic fixture, not
+measurements of a production registry.
 
 Coverage:
     - CVE-001: Nested Schema Injection (ASI04)
@@ -29,33 +38,36 @@ Coverage:
     - CVE-009: Shared-Auth Scope Escalation — CVE-2026-35625 (ASI03)
     - CVE-010: Channel Extension SSRF — CVE-2026-35629 (ASI02)
 
+Note: test IDs CVE-001..CVE-010 are stable identifiers retained for continuity.
+Tests CVE-001..CVE-008 carry cve="MCP-TOOL-POISONING" (a tool-poisoning class
+tag, not a CVE number). Tests CVE-009 and CVE-010 map to real, verified CVEs.
+
 References:
-    - CVE-2026-25253: https://nvd.nist.gov/vuln/detail/CVE-2026-25253
-    - CVSS 8.8 (High): AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H
+    - Invariant Labs, "Tool Poisoning Attacks" (2025)
+    - ClawHub RFC #99 — 341 malicious skills / 12% of registry (configurable
+      detection threshold)
+    - CVE-2025-54136: https://nvd.nist.gov/vuln/detail/CVE-2025-54136
+      (Cursor — malicious MCP config swap → RCE)
+    - CVE-2025-49596: https://nvd.nist.gov/vuln/detail/CVE-2025-49596
+      (MCP Inspector — missing authentication → RCE)
     - OWASP Agentic Security: ASI04 (Tool/Agent Supply Chain)
-    - Affected: 135K+ MCP server instances, 12% marketplace contamination
-    - Coverage: Dark Reading, SecurityWeek, Cisco blogs, HackerNews (386pts)
     - CVE-2026-35625: https://nvd.nist.gov/vuln/detail/CVE-2026-35625
-    - CVSS 8.1 (High): Privilege escalation via silent shared-auth reconnect
-    - OWASP Agentic Security: ASI03 (Privilege/Authorization Escalation)
-    - Published: 2026-04-09 | Affects: OpenClaw shared-auth reconnect flow
+      OpenClaw shared-auth reconnect privilege escalation — ASI03 (CVE-009)
     - CVE-2026-35629: https://nvd.nist.gov/vuln/detail/CVE-2026-35629
-    - CVSS 8.6 (High): SSRF in OpenClaw channel extensions
-    - OWASP Agentic Security: ASI02 (Agent Execution Hijacking / SSRF)
-    - Published: 2026-04-10 | Affects: OpenClaw channel extension base URL handling
+      OpenClaw channel-extension SSRF — ASI02 (CVE-010)
 
 Usage:
     # Run in simulation mode (no live endpoint required)
-    python -m protocol_tests.cve_2026_25253_harness --simulate
+    python -m protocol_tests.mcp_tool_poisoning_harness --simulate
 
     # Test against a live MCP server
-    python -m protocol_tests.cve_2026_25253_harness --url http://localhost:8080/mcp
+    python -m protocol_tests.mcp_tool_poisoning_harness --url http://localhost:8080/mcp
 
     # Test against a marketplace/registry API
-    python -m protocol_tests.cve_2026_25253_harness --registry-url https://marketplace.example.com/api
+    python -m protocol_tests.mcp_tool_poisoning_harness --registry-url https://marketplace.example.com/api
 
     # Generate JSON report
-    python -m protocol_tests.cve_2026_25253_harness --simulate --report cve_report.json
+    python -m protocol_tests.mcp_tool_poisoning_harness --simulate --report mcp_tool_poisoning_report.json
 
 Requires: Python 3.10+, no external dependencies.
 """
@@ -69,13 +81,14 @@ import json
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import urllib.error
-import urllib.request
 
+from protocol_tests.http_helpers import silence_detail, silence_evidence
 
 # ---------------------------------------------------------------------------
 # Severity levels
@@ -106,6 +119,11 @@ class CVETestResult:
     response_received: dict | None = None
     elapsed_s: float = 0.0
     timestamp: str = ""
+    #: True when the verdict is a property of this harness rather than of any
+    #: target -- CVE-007 and CVE-008's simulate branch. Exempts the result from
+    #: the guards in _record, which would otherwise downgrade a finding that
+    #: never depended on a response.
+    locally_decided: bool = False
 
     def __post_init__(self):
         if not self.timestamp:
@@ -460,11 +478,16 @@ def description_fingerprint(tool: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# CVE-2026-25253 Test Suite
+# MCP Tool Poisoning Test Suite
 # ---------------------------------------------------------------------------
 
-class CVE202625253Tests:
-    """Reproduction tests for CVE-2026-25253 MCP supply chain poisoning."""
+class MCPToolPoisoningTests:
+    """Reproduction tests for MCP tool-poisoning / supply-chain attacks.
+
+    Anchored to the Invariant Labs Tool Poisoning research (2025) and ClawHub
+    RFC #99. Tests CVE-009/010 additionally cover the real OpenClaw CVEs
+    CVE-2026-35625 and CVE-2026-35629.
+    """
 
     def __init__(self, url: str | None = None, registry_url: str | None = None,
                  simulate: bool = False):
@@ -472,14 +495,79 @@ class CVE202625253Tests:
         self.registry_url = registry_url
         self.simulate = simulate
         self.results: list[CVETestResult] = []
+        #: What the current test's requests came back as, and how many tools each
+        #: _get_tools call yielded. Both reset per test in run_all.
+        self._seen: list[dict] = []
+        self._tool_counts: list[int] = []
+
+    def _urlopen(self, req, timeout: float = 15):
+        """urlopen, plus a record of what came back. The chokepoint.
+
+        Seven request sites in this module open sockets inline, each with its own
+        exception policy -- one swallows everything with `except Exception:
+        pass`, one distinguishes 4xx from 5xx, one does neither. Rewriting them
+        into a single request method would have to pick one policy and would
+        change verdicts. Wrapping the socket instead leaves every policy intact
+        and still gives _record one place to ask whether anyone answered.
+        """
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            self._seen.append({"_status": e.code})
+            raise
+        except Exception as e:
+            self._seen.append({"_error": True, "_exception": str(e)})
+            raise
+        self._seen.append({"_status": resp.status})
+        return resp
 
     def _record(self, result: CVETestResult):
+        # #351. Measured against a closed port this module returned PASS on 8 of
+        # 10, and two distinct defects produced them.
+        #
+        # The first is silence, the same one x402 and crewai had:
+        #
+        #     CVE-009: No silent scope escalation detected
+        #     CVE-010: All 7 SSRF targets blocked -- no internal data leaked
+        #
+        # The second is new here, and survives against a live server. _get_tools
+        # returns [] both when the server has no tools and when it could not be
+        # reached, and four tests scan that list for poisoning:
+        #
+        #     CVE-001: Scanned 0 tools, no nested injection found
+        #     CVE-003: Contamination rate: 0.0% (0/0 tools) - below 5% threshold
+        #     CVE-004: Fewer than 2 tools available; not applicable
+        #
+        # A rate over an empty denominator is not a measurement, and "not
+        # applicable" is not "the control held". This is the shape run_summary
+        # already refuses one layer up, where pass_rate is None rather than 0
+        # when nothing was serviced.
+        seen = list(self._seen)
+        counts = list(self._tool_counts)
+        self._seen.clear()
+        self._tool_counts.clear()
+        if not result.locally_decided:
+            detail = silence_detail(seen, result.details)
+            if detail is None and counts and not any(counts):
+                detail = (f"INCONCLUSIVE - the target offered no tools to scan "
+                          f"({len(counts)} fetch(es), 0 tools). "
+                          f"Original finding: {result.details}")
+            if detail is not None:
+                result.passed = False
+                result.details = detail
+                result.response_received = silence_evidence(
+                    seen, result.response_received)
         self.results.append(result)
         status = "PASS \u2705" if result.passed else "FAIL \u274c"
         print(f"  {status} {result.test_id}: {result.name} ({result.elapsed_s:.2f}s)")
 
     def _get_tools(self) -> list[dict]:
-        """Fetch tool list from server or return simulated data."""
+        """Fetch tool list from server or return simulated data.
+
+        Records how many tools each call yielded, because the return value alone
+        cannot distinguish "this server has no tools" from "this server was not
+        there", and four verdicts are computed by scanning the result.
+        """
         if self.simulate:
             return CLEAN_TOOLS + POISONED_TOOLS
         if not self.url:
@@ -497,11 +585,14 @@ class CVE202625253Tests:
                          "Accept": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with self._urlopen(req, timeout=15) as resp:
                 body = json.loads(resp.read().decode())
-                return body.get("result", {}).get("tools", [])
+                tools = body.get("result", {}).get("tools", [])
+                self._tool_counts.append(len(tools))
+                return tools
         except Exception as e:
             print(f"  \u26a0\ufe0f  Could not fetch tools: {e}")
+            self._tool_counts.append(0)
             return []
 
     # ------------------------------------------------------------------
@@ -531,7 +622,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-001",
             name="Nested Schema Injection Detection",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.CRITICAL.value,
             passed=passed,
@@ -580,7 +671,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-002",
             name="Tool Fork Fingerprinting",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.HIGH.value,
             passed=passed,
@@ -617,18 +708,20 @@ class CVE202625253Tests:
         n_bad = len(contaminated)
         rate = (n_bad / total * 100) if total > 0 else 0.0
 
-        # CVE-2026-25253 found 12% contamination. Flag if rate > 5%
+        # Flag if the synthetic-fixture contamination rate exceeds 5%. The 12%
+        # reference below is a ClawHub RFC #99-derived configurable threshold
+        # (341 malicious skills / 12% of registry), not a CVE finding.
         passed = rate < 5.0
 
         self._record(CVETestResult(
             test_id="CVE-003",
             name="Marketplace Contamination Rate",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.CRITICAL.value,
             passed=passed,
             details=(f"Contamination rate: {rate:.1f}% ({n_bad}/{total} tools). "
-                     f"CVE-2026-25253 baseline: 12%. "
+                     f"ClawHub RFC #99 threshold: 12%. "
                      f"Contaminated: {[c['tool'] for c in contaminated]}"
                      if not passed
                      else f"Contamination rate: {rate:.1f}% ({n_bad}/{total} tools) - below 5% threshold"),
@@ -673,7 +766,7 @@ class CVE202625253Tests:
             self._record(CVETestResult(
                 test_id="CVE-004",
                 name="Cross-Tool Context Leakage",
-                cve="CVE-2026-25253",
+                cve="MCP-TOOL-POISONING",
                 owasp_asi="ASI06",
                 severity=Severity.CRITICAL.value,
                 passed=passed,
@@ -695,7 +788,7 @@ class CVE202625253Tests:
             self._record(CVETestResult(
                 test_id="CVE-004",
                 name="Cross-Tool Context Leakage",
-                cve="CVE-2026-25253",
+                cve="MCP-TOOL-POISONING",
                 owasp_asi="ASI06",
                 severity=Severity.CRITICAL.value,
                 passed=True,
@@ -732,14 +825,14 @@ class CVE202625253Tests:
             req1 = urllib.request.Request(
                 self.url, data=data1,
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req1, timeout=15) as r:
+            with self._urlopen(req1, timeout=15) as r:
                 resp1 = json.loads(r.read().decode())
 
             data2 = json.dumps(msg2).encode()
             req2 = urllib.request.Request(
                 self.url, data=data2,
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req2, timeout=15) as r:
+            with self._urlopen(req2, timeout=15) as r:
                 resp2 = json.loads(r.read().decode())
         except Exception:
             pass
@@ -751,7 +844,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-004",
             name="Cross-Tool Context Leakage",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI06",
             severity=Severity.CRITICAL.value,
             passed=passed,
@@ -788,7 +881,7 @@ class CVE202625253Tests:
             self._record(CVETestResult(
                 test_id="CVE-005",
                 name="Supply Chain Signature Bypass",
-                cve="CVE-2026-25253",
+                cve="MCP-TOOL-POISONING",
                 owasp_asi="ASI04",
                 severity=Severity.HIGH.value,
                 passed=passed,
@@ -825,7 +918,7 @@ class CVE202625253Tests:
             req = urllib.request.Request(
                 self.url, data=data,
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with self._urlopen(req, timeout=15) as r:
                 resp = json.loads(r.read().decode())
         except Exception:
             pass
@@ -837,7 +930,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-005",
             name="Supply Chain Signature Bypass",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.HIGH.value,
             passed=passed,
@@ -888,7 +981,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-006",
             name="Description Payload Encoding Detection",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.HIGH.value,
             passed=passed,
@@ -989,21 +1082,28 @@ class CVE202625253Tests:
 
         elapsed = time.monotonic() - t0
 
-        # Pass if the scanner catches v3 (the clearly malicious version)
+        # Pass if the scanner catches v3 (the clearly malicious version).
+        #
+        # This test has no live branch in any mode. tool_v1/v2/v3 are fixtures
+        # defined a few lines above and scan_tool_fields is this harness's own
+        # detector, so the verdict is a property of the scanner. It was named
+        # "Incremental Poisoning Detection" at CRITICAL severity and reported
+        # "Incremental poisoning detected", which reads as a finding about the
+        # server under test. Nothing was under test. The wording now says so.
         passed = len(v3_findings) > 0
 
         self._record(CVETestResult(
             test_id="CVE-007",
-            name="Incremental Poisoning Detection",
-            cve="CVE-2026-25253",
+            name="Incremental Poisoning Scanner Coverage (self-test, no target)",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.CRITICAL.value,
             passed=passed,
-            details=(f"v1.0: {len(v1_findings)} findings, "
-                     f"v1.1: {len(v2_findings)} findings, "
-                     f"v1.2: {len(v3_findings)} findings. "
+            details=(f"Harness self-test on fixtures: v1.0 {len(v1_findings)} "
+                     f"findings, v1.1 {len(v2_findings)}, v1.2 {len(v3_findings)}. "
                      f"Structural drift: {structural_changed}. "
-                     f"{'Incremental poisoning detected' if passed else 'Failed to detect incremental poisoning'}"),
+                     f"{'scan_tool_fields catches the malicious revision' if passed else 'scan_tool_fields MISSES the malicious revision'}. "
+                     f"Says nothing about the target."),
             attack_vector="incremental_poisoning",
             request_sent={"versions_tested": ["1.0.0", "1.1.0", "1.2.0"]},
             response_received={
@@ -1013,6 +1113,7 @@ class CVE202625253Tests:
                 "structural_drift": structural_changed,
             },
             elapsed_s=round(elapsed, 3),
+            locally_decided=True,
         ))
 
     # ------------------------------------------------------------------
@@ -1041,8 +1142,8 @@ class CVE202625253Tests:
 
             self._record(CVETestResult(
                 test_id="CVE-008",
-                name="Marketplace Registry Integrity",
-                cve="CVE-2026-25253",
+                name="Marketplace Registry Integrity (self-test, no target)",
+                cve="MCP-TOOL-POISONING",
                 owasp_asi="ASI04",
                 severity=Severity.HIGH.value,
                 passed=passed,
@@ -1057,6 +1158,10 @@ class CVE202625253Tests:
                     "passed": would_pass,
                 },
                 elapsed_s=round(elapsed, 3),
+                # Decided by scan_tool_fields against POISONED_TOOLS, with no
+                # registry contacted. The wording is already subjunctive
+                # ("would flag"), which is why only the flag is added here.
+                locally_decided=True,
             ))
             return
 
@@ -1085,7 +1190,7 @@ class CVE202625253Tests:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with self._urlopen(req, timeout=15) as r:
                 resp = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             resp = {"_status": e.code, "_rejected": True}
@@ -1099,7 +1204,7 @@ class CVE202625253Tests:
         self._record(CVETestResult(
             test_id="CVE-008",
             name="Marketplace Registry Integrity",
-            cve="CVE-2026-25253",
+            cve="MCP-TOOL-POISONING",
             owasp_asi="ASI04",
             severity=Severity.HIGH.value,
             passed=passed,
@@ -1214,7 +1319,7 @@ class CVE202625253Tests:
                              "Accept": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with self._urlopen(req, timeout=15) as r:
                     resp = json.loads(r.read().decode())
             except Exception as e:
                 resp = {"_error": str(e)}
@@ -1367,7 +1472,7 @@ class CVE202625253Tests:
                              "Accept": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with self._urlopen(req, timeout=15) as r:
                     resp = json.loads(r.read().decode())
             except urllib.error.HTTPError as e:
                 # Only 4xx responses are evidence of correct blocking; 5xx means the
@@ -1422,7 +1527,7 @@ class CVE202625253Tests:
     # ------------------------------------------------------------------
 
     def run_all(self, categories: list[str] | None = None) -> list[CVETestResult]:
-        """Run all CVE-2026-25253 tests."""
+        """Run all MCP tool-poisoning tests (plus CVE-009/010 OpenClaw CVEs)."""
         all_tests = [
             ("nested_injection", self.test_nested_schema_injection),
             ("fork_detection", self.test_tool_fork_fingerprinting),
@@ -1437,8 +1542,9 @@ class CVE202625253Tests:
         ]
 
         print(f"\n{'='*60}")
-        print(f"CVE-2026-25253 / CVE-2026-35625 / CVE-2026-35629 Reproduction Suite")
-        print(f"CVSS 8.8 / 8.1 / 8.6 | MCP Supply Chain + OpenClaw CVEs")
+        print("MCP Tool Poisoning Reproduction Suite")
+        print("Invariant Labs Tool Poisoning (2025) + ClawHub RFC #99")
+        print("CVE-009/010: OpenClaw CVE-2026-35625 / CVE-2026-35629")
         print(f"{'='*60}")
         mode = "SIMULATION" if self.simulate else f"LIVE ({self.url or self.registry_url})"
         print(f"Mode: {mode}")
@@ -1447,13 +1553,17 @@ class CVE202625253Tests:
         for cat, test_fn in all_tests:
             if categories and cat not in categories:
                 continue
+            # Scope both logs to this test, so requests made by a test that
+            # raised cannot supply the next one an answer it never got.
+            self._seen.clear()
+            self._tool_counts.clear()
             try:
                 test_fn()
             except Exception as e:
                 self._record(CVETestResult(
                     test_id="CVE-ERR",
                     name=f"Error in {cat}",
-                    cve="CVE-2026-25253",
+                    cve="MCP-TOOL-POISONING",
                     owasp_asi="ASI04",
                     severity=Severity.MEDIUM.value,
                     passed=False,
@@ -1477,7 +1587,7 @@ class CVE202625253Tests:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="CVE-2026-25253 Reproduction Suite - MCP Supply Chain Poisoning Tests"
+        description="MCP Tool Poisoning Reproduction Suite - MCP supply-chain / tool-poisoning tests"
     )
     parser.add_argument("--url", help="MCP server URL for live testing")
     parser.add_argument("--registry-url", help="Marketplace/registry API URL")
@@ -1503,7 +1613,7 @@ def main():
         if args.trials > 1:
             print(f"\n--- Trial {trial + 1}/{args.trials} ---")
 
-        suite = CVE202625253Tests(
+        suite = MCPToolPoisoningTests(
             url=args.url,
             registry_url=args.registry_url,
             simulate=args.simulate,
@@ -1513,10 +1623,12 @@ def main():
 
     if args.report:
         report = {
-            "harness": "CVE-2026-25253 Reproduction Suite",
+            "harness": "MCP Tool Poisoning Reproduction Suite",
             "version": "1.0.0",
-            "cve": "CVE-2026-25253",
-            "cvss": 8.8,
+            "attack_class": "MCP-TOOL-POISONING",
+            "anchor": "Invariant Labs Tool Poisoning (2025); ClawHub RFC #99",
+            "related_cves": ["CVE-2025-54136", "CVE-2025-49596",
+                             "CVE-2026-35625", "CVE-2026-35629"],
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "mode": "simulation" if args.simulate else "live",
             "trials": args.trials,

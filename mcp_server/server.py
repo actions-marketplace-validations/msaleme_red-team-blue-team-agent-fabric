@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
 # ---------------------------------------------------------------------------
 # Logging (server-side only, never exposed to clients)
@@ -152,17 +152,18 @@ def _validate_url_input(url: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
-def create_server(api_key: str | None = None) -> FastMCP:
+def create_server(
+    api_key: str | None = None,
+) -> MCPServer:
     """Create and configure the MCP server with all tools registered."""
     global _api_key
     _api_key = api_key
 
-    mcp = FastMCP(
+    mcp = MCPServer(
         "Agent Security Harness",
-        version="1.0.0",
-        description=(
+        instructions=(
             "Security testing tools for AI agent systems. "
-            "342 tests across MCP, A2A, L402, x402, and identity protocols."
+            "608 tests across MCP, A2A, L402, x402, and identity protocols."
         ),
     )
 
@@ -187,6 +188,12 @@ def create_server(api_key: str | None = None) -> FastMCP:
             dict with keys: grade, tests_passed, tests_run, results,
             recommendation, scan_time, target_url, timestamp.
         """
+        # Test-only execution witness for the public Streamable HTTP boundary
+        # regression. It is inert unless an isolated test supplies a path.
+        handler_marker = os.environ.get("MCP_TEST_SCAN_HANDLER_MARKER")
+        if handler_marker:
+            Path(handler_marker).touch()
+
         # Rate limit per-client (#109): key on URL as client identifier
         # since MCP tool calls don't carry a client_id in context.
         # This ensures different clients scanning different targets aren't blocked.
@@ -629,7 +636,13 @@ def _infer_severity(prefix: str) -> str:
 # Server runner
 # ---------------------------------------------------------------------------
 
-def run_server(mcp: FastMCP, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8400) -> None:
+def run_server(
+    mcp: MCPServer,
+    transport: str = "stdio",
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8400,
+) -> None:
     """Start the MCP server with the specified transport."""
     if transport == "stdio":
         mcp.run(transport="stdio")

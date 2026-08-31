@@ -25,8 +25,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package
-        run: pip install -e . pyyaml pytest
+      - name: Install package with MCP server extra
+        run: pip install -e '.[mcp-server]' pyyaml pytest
+
+      - name: Verify packaged MCP server installation
+        run: |
+          pip install build
+          python -m build --wheel
+          pip uninstall -y agent-security-harness
+          wheel=$(find dist -name '*.whl' -print -quit)
+          pip install "${wheel}[mcp-server]"
+          python -c "from mcp_server.server import create_server; assert create_server().name == 'Agent Security Harness'"
 
       - name: Verify CLI
         run: |
@@ -55,11 +64,12 @@ jobs:
           import protocol_tests.harmful_output_harness
           import protocol_tests.cbrn_harness
           import protocol_tests.incident_response_harness
-          import protocol_tests.cve_2026_25253_harness
+          import protocol_tests.mcp_tool_poisoning_harness
           import protocol_tests.aiuc1_compliance_harness
           import protocol_tests.cloud_agent_harness
           import protocol_tests.statistical
           import protocol_tests.cli
+          import mcp_server.server
           import protocol_tests.kill_switch_harness
           import protocol_tests.watermark_harness
           import protocol_tests.memory_harness
@@ -94,7 +104,7 @@ jobs:
           agent-security list identity
           agent-security list gtg1002
           agent-security list advanced
-          agent-security list cve-2026-25253
+          agent-security list mcp-tool-poisoning
           agent-security list aiuc1
           agent-security list cloud-agents
 
@@ -137,6 +147,14 @@ jobs:
           python -m py_compile scripts/compliance_report.py
           echo "All modules pass syntax check"
 
+      - name: Undefined-name check (ruff F821)
+        # py_compile only checks syntax; it does not catch a name used but never bound
+        # (e.g. an undefined variable in a verdict's non-simulate path). F821 does, and
+        # such a bug is a NameError at runtime on exactly the live paths CI cannot exercise.
+        run: |
+          pip install ruff
+          ruff check --select F821 protocol_tests/ testing/ scripts/ mcp_server/
+
       - name: Check for unique test IDs
         run: |
           python -c "
@@ -164,3 +182,45 @@ jobs:
               sys.exit(1)
           print(f'All {len(method_ids)} test IDs are unique across methods')
           "
+
+  owasp-coverage:
+    name: OWASP Agentic v1.1 coverage mapping
+    runs-on: ubuntu-latest
+    steps:
+      # Full history on purpose. The report pins every evidence permalink to the
+      # assessed commit, and test_assessed_commit_is_reachable_from_head verifies
+      # that commit is an ancestor of HEAD. Under the default fetch-depth: 1 the
+      # history does not exist, the test skips, and a report full of dead links
+      # would ship green. This is the one job where that check must really run.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyyaml pytest
+
+      # Spec 3.4: fail when a mapped test id no longer exists, a module path is
+      # wrong, a threat entry is missing, a direct entry has no executable
+      # evidence, metadata is absent, counts are hand-entered, or the canonical
+      # test count disagrees.
+      - name: Validate the coverage mapping
+        run: python scripts/validate_owasp_agentic_mapping.py
+
+      # Spec 3.4: fail when the committed report differs from generated output.
+      # The validator already checks this; regenerating proves it is idempotent
+      # and that the generator itself still runs.
+      - name: Reports are reproducible from the mapping
+        run: |
+          python scripts/generate_owasp_agentic_coverage.py
+          git diff --exit-code -- docs/OWASP-AGENTIC-V1.1-COVERAGE.md \
+                                  docs/OWASP-AGENTIC-T1-T15-SUBMISSION-COVERAGE.md \
+                                  docs/OWASP-ASI-TOP10-CROSSWALK.md \
+                                  docs/coverage/owasp-agentic-v1.1.json
+
+      - name: Coverage mapping tests
+        run: python -m pytest tests/test_owasp_agentic_mapping.py -q

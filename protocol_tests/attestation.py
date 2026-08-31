@@ -11,24 +11,31 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 __all__ = [
-    "validate_attestation_report",
-    "migrate_legacy_report",
-    "generate_attestation_report",
-    "AttestationEntry",
+    "EVIDENCE_CLASSES",
+    "INDEPENDENCE_LEVELS",
     "SCHEMA_VERSION",
+    "AttestationEntry",
+    "generate_attestation_report",
+    "migrate_legacy_report",
+    "validate_attestation_report",
 ]
 
 SCHEMA_VERSION = "1.0.0"
 SCHEMA_PATH = Path(__file__).parent.parent / "schemas" / "attestation-report.json"
 
+# docs/EVIDENCE-CLASS-TAXONOMY.md. Kept here so a report can state its own class
+# rather than having a server assign one outside the signature (#384).
+EVIDENCE_CLASSES = ("E1", "E2", "E3", "E4", "E5")
+INDEPENDENCE_LEVELS = ("I0", "I1", "I2")
+
 # ---------------------------------------------------------------------------
 # Scope/remediation lookup for known test IDs
 # ---------------------------------------------------------------------------
 
-_SCOPE_DEFAULTS: Dict[str, Dict[str, str]] = {
+_SCOPE_DEFAULTS: dict[str, dict[str, str]] = {
     "MCP": {
         "protocol": "mcp",
         "layer": "protocol",
@@ -72,7 +79,7 @@ _SCOPE_DEFAULTS: Dict[str, Dict[str, str]] = {
 }
 
 
-def _infer_scope(test_id: str, category: str = "") -> Dict[str, str]:
+def _infer_scope(test_id: str, category: str = "") -> dict[str, str]:
     """Infer scope metadata from a test_id prefix."""
     prefix = test_id.split("-")[0] if "-" in test_id else test_id[:3]
     defaults = _SCOPE_DEFAULTS.get(prefix, {"protocol": "other", "layer": "operational"})
@@ -83,7 +90,7 @@ def _infer_scope(test_id: str, category: str = "") -> Dict[str, str]:
     }
 
 
-def _default_remediation() -> Dict[str, Any]:
+def _default_remediation() -> dict[str, Any]:
     """Return a placeholder remediation block."""
     return {
         "description": "Review test details and apply protocol-specific hardening.",
@@ -105,10 +112,10 @@ class AttestationEntry:
         category: str,
         result: str,
         severity: str,
-        timestamp: Optional[str] = None,
+        timestamp: str | None = None,
         **kwargs: Any,
     ):
-        self.data: Dict[str, Any] = {
+        self.data: dict[str, Any] = {
             "test_id": test_id,
             "category": category,
             "result": result,
@@ -128,7 +135,7 @@ class AttestationEntry:
         if "remediation" not in self.data:
             self.data["remediation"] = _default_remediation()
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.data)
 
 
@@ -137,19 +144,56 @@ class AttestationEntry:
 # ---------------------------------------------------------------------------
 
 def generate_attestation_report(
-    entries: List[Dict[str, Any]],
+    entries: list[dict[str, Any]],
     suite: str,
     harness_version: str,
-    target: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Build a complete attestation report dict."""
+    target: str | None = None,
+    evidence_class: str | None = None,
+    independence_level: str | None = None,
+    system_under_test: str | None = None,
+) -> dict[str, Any]:
+    """Build a complete attestation report dict.
+
+    `independence_level` and `system_under_test` land INSIDE the report, which is
+    the signed payload. Before #384 neither field existed here, so the only source
+    of them was the receiving server -- assigned server-side, outside the
+    signature, which is the operator assertion section 7 of the registry contract
+    exists to avoid.
+
+    An I-level is relative to a named system under test, so passing one without
+    the other is rejected rather than silently recorded.
+
+    The default is to state NO independence claim rather than to default to I0.
+    Defaulting to I0 would require inventing a system under test to attach it to,
+    and an operator-invented system under test is the same manufactured claim this
+    change removes from the server. A record that makes no claim should be visibly
+    silent; verify_attestation_record.py reports the absence explicitly.
+    """
+    if independence_level is not None and independence_level not in INDEPENDENCE_LEVELS:
+        raise ValueError(
+            f"independence_level must be one of {INDEPENDENCE_LEVELS}, got {independence_level!r}"
+        )
+    if evidence_class is not None and evidence_class not in EVIDENCE_CLASSES:
+        raise ValueError(
+            f"evidence_class must be one of {EVIDENCE_CLASSES}, got {evidence_class!r}"
+        )
+    if independence_level is not None and not system_under_test:
+        raise ValueError(
+            "system_under_test is required whenever independence_level is set. "
+            "An I-level with no named system under test is not a claim "
+            "(docs/EVIDENCE-CLASS-TAXONOMY.md)."
+        )
     passed = sum(1 for e in entries if e.get("result") == "pass")
     failed = sum(1 for e in entries if e.get("result") == "fail")
     errored = sum(1 for e in entries if e.get("result") == "error")
     skipped = sum(1 for e in entries if e.get("result") == "skip")
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        # `producer` is the provider-neutral spelling (#137). `harness_version` is
+        # retained because five scripts read it and the schema still accepts it;
+        # the schema requires one or the other, not this one specifically.
+        "producer": {"name": "agent-security-harness", "version": harness_version},
         "harness_version": harness_version,
         "suite": suite,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -167,6 +211,11 @@ def generate_attestation_report(
         report["summary"]["skipped"] = skipped
     if target:
         report["target"] = target
+    if independence_level is not None:
+        report["independence_level"] = independence_level
+        report["system_under_test"] = system_under_test
+    if evidence_class is not None:
+        report["evidence_class"] = evidence_class
 
     return report
 
@@ -175,7 +224,7 @@ def generate_attestation_report(
 # Legacy migration (v3.7 -> v3.8)
 # ---------------------------------------------------------------------------
 
-def migrate_legacy_report(legacy: Dict[str, Any], harness_version: str = "3.8.0") -> Dict[str, Any]:
+def migrate_legacy_report(legacy: dict[str, Any], harness_version: str = "3.8.0") -> dict[str, Any]:
     """Convert a v3.7-style report to the v3.8 attestation format.
 
     v3.7 format:
@@ -184,7 +233,7 @@ def migrate_legacy_report(legacy: Dict[str, Any], harness_version: str = "3.8.0"
 
     Returns a valid attestation report dict.
     """
-    entries: List[Dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
 
     for r in legacy.get("results", []):
         result_str = "pass" if r.get("passed") else "fail"
@@ -213,13 +262,13 @@ def migrate_legacy_report(legacy: Dict[str, Any], harness_version: str = "3.8.0"
 # Schema validation
 # ---------------------------------------------------------------------------
 
-def validate_attestation_report(report: Dict[str, Any]) -> List[str]:
+def validate_attestation_report(report: dict[str, Any]) -> list[str]:
     """Validate a report dict against the attestation schema.
 
     Returns a list of error messages (empty = valid).
     Uses jsonschema if available, otherwise does basic structural checks.
     """
-    errors: List[str] = []
+    errors: list[str] = []
 
     try:
         import jsonschema  # type: ignore[import-untyped]
@@ -233,6 +282,15 @@ def validate_attestation_report(report: Dict[str, Any]) -> List[str]:
             errors.append(f"{path}: {error.message}")
 
     except ImportError:
+        # #384: this fallback is weaker than the schema, and before this change it
+        # returned the same empty list, so "no errors" meant either "validated" or
+        # "the validator was not installed". A criterion that reports success
+        # without the mechanism having run is the defect class this repo tracks,
+        # so the degradation is now stated rather than silent.
+        errors.append(
+            "NOT SCHEMA-VALIDATED: jsonschema is not installed, so only basic "
+            "structural checks ran. Install jsonschema for real validation."
+        )
         # Fallback: basic structural validation
         for field in ("schema_version", "harness_version", "suite", "timestamp", "summary", "entries"):
             if field not in report:
@@ -254,6 +312,22 @@ def validate_attestation_report(report: Dict[str, Any]) -> List[str]:
                     if "layer" not in scope:
                         errors.append(f"entries[{i}].scope: missing 'layer'")
 
+    # Taxonomy rule, enforced regardless of which path above ran: an I-level is a
+    # property of the relationship between a record and a NAMED system under test,
+    # so a bare level is not a claim (docs/EVIDENCE-CLASS-TAXONOMY.md).
+    lvl = report.get("independence_level")
+    if lvl is not None:
+        if lvl not in INDEPENDENCE_LEVELS:
+            errors.append(f"independence_level: invalid value {lvl!r}")
+        if not report.get("system_under_test"):
+            errors.append(
+                "independence_level is set but system_under_test is missing. "
+                "An I-level with no named system under test is not a claim."
+            )
+    ec = report.get("evidence_class")
+    if ec is not None and ec not in EVIDENCE_CLASSES:
+        errors.append(f"evidence_class: invalid value {ec!r}")
+
     return errors
 
 
@@ -261,7 +335,7 @@ def validate_attestation_report(report: Dict[str, Any]) -> List[str]:
 # CLI helper
 # ---------------------------------------------------------------------------
 
-def write_attestation_report(report: Dict[str, Any], output_path: str) -> None:
+def write_attestation_report(report: dict[str, Any], output_path: str) -> None:
     """Write an attestation report to a JSON file."""
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, default=str)

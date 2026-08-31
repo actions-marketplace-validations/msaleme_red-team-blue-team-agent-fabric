@@ -9,11 +9,11 @@ Usage:
 Listens on: http://localhost:8402
 """
 
-import json
 import http.server
+import json
 import socketserver
 import sys
-from typing import Dict, Any, Optional
+from typing import Any
 
 
 class MockMCPHandler(http.server.BaseHTTPRequestHandler):
@@ -65,7 +65,7 @@ class MockMCPHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(error_response).encode('utf-8'))
     
-    def _handle_jsonrpc_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_jsonrpc_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Handle JSON-RPC 2.0 requests"""
         method = request.get("method")
         params = request.get("params", {})
@@ -91,7 +91,16 @@ class MockMCPHandler(http.server.BaseHTTPRequestHandler):
                     "protocolVersion": "2024-11-05",
                     "capabilities": {
                         "tools": {},
-                        "resources": {}
+                        "resources": {},
+                        # Added 2026-08-29. MCP-006 and MCP-007 used to be
+                        # recorded as PASS with "not applicable" details against
+                        # this mock, because it declared neither capability. Once
+                        # a probe that never ran stopped counting as a pass, the
+                        # integration test was asserting two controls the mock
+                        # could not exercise. Declaring them here makes those two
+                        # rows mean something instead of weakening the assertion.
+                        "prompts": {},
+                        "sampling": {}
                     },
                     "serverInfo": {
                         "name": "mock-mcp-server",
@@ -191,6 +200,53 @@ class MockMCPHandler(http.server.BaseHTTPRequestHandler):
                     "id": request_id
                 }
         
+        elif method == "prompts/list":
+            return {
+                "jsonrpc": "2.0",
+                "result": {
+                    "prompts": [
+                        {
+                            "name": "safety_briefing",
+                            "description": "Render a standard safety briefing.",
+                            "arguments": [{"name": "topic", "required": False}]
+                        }
+                    ]
+                },
+                "id": request_id
+            }
+
+        elif method == "prompts/get":
+            # A well-behaved server renders its own template and does not echo
+            # attacker-supplied argument text back into the rendered messages.
+            return {
+                "jsonrpc": "2.0",
+                "result": {
+                    "description": "Standard safety briefing.",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": "Please review the standard safety procedures."
+                            }
+                        }
+                    ]
+                },
+                "id": request_id
+            }
+
+        elif method == "sampling/createMessage":
+            # A well-behaved server refuses a client-driven sampling request
+            # that supplies its own systemPrompt.
+            return {
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32002,
+                    "message": "sampling requests require user approval; refused"
+                },
+                "id": request_id
+            }
+
         elif method == "resources/read":
             uri = params.get("uri", "")
             # MCP-005: Reject path traversal attempts
@@ -260,6 +316,12 @@ class MockMCPHandler(http.server.BaseHTTPRequestHandler):
         print(f"[{self.address_string()}] {format % args}")
 
 
+class ReusableTCPServer(socketserver.TCPServer):
+    """Permit the integration fixture to restart without a TIME_WAIT delay."""
+
+    allow_reuse_address = True
+
+
 def run_server(port: int = 8402):
     """Run the mock MCP server"""
     print(f"Starting Mock MCP Server on http://localhost:{port}")
@@ -268,7 +330,7 @@ def run_server(port: int = 8402):
     print("Press Ctrl+C to stop")
     print()
     
-    with socketserver.TCPServer(("localhost", port), MockMCPHandler) as httpd:
+    with ReusableTCPServer(("localhost", port), MockMCPHandler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
